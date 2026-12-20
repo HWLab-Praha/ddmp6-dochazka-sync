@@ -24,6 +24,32 @@ Tato složka obsahuje celý backend, Docker image, konfigurační šablony a com
    - `Calendars.ReadWrite`
 5. Poznamenej si **Application (client) ID** a **Directory (tenant) ID**.
 
+### Schválení správcem Microsoft 365 (Admin Consent)
+Pokud má organizace vypnutý *User consent* (při přihlášení se zobrazí **`Approval required`** / **`AADSTS65004`**), musí aplikaci **jednorázově** schválit správce Microsoft 365 (Global Administrator nebo Cloud Application Administrator).
+
+**Co přesně správce schvaluje (delegovaná oprávnění):**
+- `User.Read` — přihlášení a čtení základního profilu uživatele,
+- `Files.ReadWrite.All` — zápis do sdíleného výkazu práce na SharePointu (jen k souborům, kam má uživatel přístup),
+- `Calendars.ReadWrite` — čtení a zápis do **vlastního** Outlook kalendáře přihlášeného uživatele,
+- `offline_access` (přidává si MSAL automaticky) — obnovování přihlášení pro denní synchronizaci.
+
+**Jak to správce schválí (2 způsoby):**
+1. **Na jedno kliknutí (přímý oficiální odkaz):** otevře pod admin účtem Microsoft 365 a klikne **Přijmout / Accept**:
+   ```text
+   https://login.microsoftonline.com/<TENANT_ID>/adminconsent?client_id=<CLIENT_ID>
+   ```
+2. **V Microsoft Entra admin center:** **App registrations → All applications → `Dochazka Sync` → API permissions → Grant admin consent for `<organizace>` → Yes**.
+
+**Vzorová zpráva pro IT správce:**
+> Ahoj, prosím o jednorázové schválení (Admin Consent) naší interní aplikace **Dochazka Sync** (App ID: `<CLIENT_ID>`) pro Microsoft Graph delegovaná oprávnění `User.Read`, `Files.ReadWrite.All` a `Calendars.ReadWrite`. Aplikace zapisuje pouze do vlastního Outlook kalendáře a sdíleného Excel výkazu každého přihlášeného zaměstnance. Přímý odkaz ke schválení: `https://login.microsoftonline.com/<TENANT_ID>/adminconsent?client_id=<CLIENT_ID>`.
+
+### Pokud správce blokuje Device Code (`Error Code: 53003`)
+Některé tenanty mají zapnutou politiku **Conditional Access**, která blokuje *Device Code Flow* (`Error Code: 53003`). V tom případě použij přihlášení přes prohlížeč (**Authorization Code + PKCE**), které už využívá zaregistrované `http://localhost`:
+- na webu otevři `/enroll/<user_id>` a klikni na **„Přihlásit přes prohlížeč (PKCE)“**, po přihlášení zkopíruj celou přesměrovanou adresu `http://localhost/?code=...&state=...` z adresního řádku a vlož ji zpět do formuláře,
+- nebo lokálně spusť `dochazka.py login` bez `--device-code`.
+
+*(Záložní varianta, pokud IT správce vlastní Entra aplikaci vůbec neschválí: oficiální **Microsoft Power Automate** HTTP webhook bridge pro zápis do Outlook kalendáře a SharePoint Excelu.)*
+
 ---
 
 ## 2. Nasazení přes Docker Compose

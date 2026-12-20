@@ -53,6 +53,8 @@ Svůj stav, poslední synchronizaci i přenos hodin kdykoli najdeš na **`<PORTA
 ---
 
 ## Časté dotazy
+- **Co když Microsoft 365 hlásí `Error Code: 53003` (blokace Device Code)?** Klikni na svém profilu `<PORTAL_URL>/enroll/<id>` na **„Přihlásit přes prohlížeč (PKCE)“**, přihlas se, a celou přesměrovanou adresu `http://localhost/?code=...&state=...` vlož zpět do formuláře.
+- **Co když se zobrazí `Approval required` / `AADSTS65004`?** Organizace vyžaduje jednorázové schválení aplikace správcem Microsoft 365 (*Admin Consent*). Požádej správce serveru/IT — postup i přímý schvalovací odkaz jsou v `server/README.md`.
 - **Co když se mi změní telefon / MAC adresa?** Otevři `<PORTAL_URL>/enroll`, vyplň stejné **Krátké ID** a uprav MAC adresu (nebo vyber nové zařízení). Historie hodin i přihlášení M365 zůstanou zachované.
 - **Musím něco klikat každý den?** Ne – server každý den ve `22:00` sám stáhne přítomnost a zapíše ji do Outlooku i Excelu.
 
