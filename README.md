@@ -7,10 +7,12 @@ Automatizace docházky a výkazu práce podle potřeb **DDM Praha 6 (DDM P6)**. 
 
 ---
 
-## Rychlý přehled webového portálu (`https://dochazka.example.local/`, lokální síť / VPN)
-- **`/`** — **⚡ Rychlý zápis hodin** přímo do Outlooku i výkazu práce + upozornění na nedostatek hodin + přehled týmu.
-- **`/enroll`** — jednoduchá registrace člena týmu (pokročilé volby jsou schované za rozbalovacím blokem).
-- **`/enroll/<id>`** — osobní zápis hodin, dorovnání měsíčního minima jedním klikem (`#topup`), zpětný zápis a kontrola duplicit v Outlooku (`#calendar-sync`).
+## Rychlý přehled portálu Infranet (`https://infranet.example.local/`, lokální síť / VPN)
+Portál **Infranet** spojuje 3 moduly do jednoho webu:
+- **Docházka (`/` & `/enroll`)** — **⚡ Rychlý zápis hodin**, samoobslužný balíček Wi-Fi + auto-VPN (`/api/me/enroll.json`), upozornění na nedostatek hodin a přehled týmu.
+- **Certifikát & síť (`/cert`)** — veřejně dostupná instalace lokálního CA certifikátu na jedno kliknutí (Windows `.cmd`, macOS/iOS `.mobileconfig`, Linux příkazy, skryté `<details>` sekce pro Android/QR/SHA-256/seznam služeb a živé ověření HTTPS).
+- **Správa účtů (`/accounts`, admin)** — matice párování **BookStack ↔ WireGuard VPN ↔ Docházka ↔ M365 ↔ Plán směn (`.xlsx`)** s detekcí nespárovaných profilů a akcemi na 1 klik (`.enroll.json`, `.conf`, zapnout/vypnout).
+- **`/enroll/<id>`** — osobní zápis hodin, dorovnání měsíčního minima jedním klikem (`#topup`), celoroční zpětný zápis a kontrola duplicit v Outlooku (`#calendar-sync`).
 - **`POST /api/users/<id>/log-hours`** — API pro přímý zápis hodin do Outlook kalendáře a SharePoint Excelu.
 
 ## Kudy pokračovat?

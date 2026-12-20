@@ -2700,3 +2700,201 @@ def test_wireguard_store_matching_and_me_self_service_isolation(tmp_path: Path) 
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_infranet_cert_portal_and_accounts_matrix(tmp_path: Path) -> None:
+    import bcrypt
+    from dochazka.accounts import build_accounts_matrix
+    from dochazka.bundle import save_site_config_file
+    from dochazka.web_auth import WebAuthStore, parse_bookstack_tsv
+    from dochazka.wireguard import WireGuardProfile, WireGuardStore
+
+    cert_dir = tmp_path / "cert_assets"
+    cert_dir.mkdir(parents=True)
+    (cert_dir / "ca.crt").write_text("-----BEGIN CERTIFICATE-----\nDEMO\n-----END CERTIFICATE-----\n", encoding="utf-8")
+    (cert_dir / "install-ca.cmd").write_text("@echo off\r\n", encoding="utf-8")
+    (cert_dir / "qr-cert.svg").write_text("<svg></svg>", encoding="utf-8")
+    (cert_dir / "secret.txt").write_text("MUST_NOT_BE_SERVED", encoding="utf-8")
+
+    site_path = tmp_path / "data" / "site_config.json"
+    auth_path = tmp_path / "data" / "auth_users.json"
+    wg_path = tmp_path / "data" / "wireguard_profiles.json"
+    users_dir = tmp_path / "data" / "users"
+
+    save_site_config_file(
+        {
+            "portal_name": "Infranet",
+            "org_name": "Demo Org",
+            "portal_url": "https://infranet.example.local",
+            "cert_url": "http://cert.example.local",
+            "cert": {
+                "enabled": True,
+                "title": "Demo Certifikát",
+                "ca_name": "Demo Local Root CA",
+                "sha256": "AA:BB:CC:DD",
+                "crt_filename": "ca.crt",
+                "pem_filename": "ca.pem",
+                "mobileconfig_filename": "ca.mobileconfig",
+                "cmd_filename": "install-ca.cmd",
+                "ps1_filename": "install-ca.ps1",
+                "qr_filename": "qr-cert.svg",
+                "assets_base_url": "/cert",
+            },
+            "services": [
+                {"name": "Wiki", "url": "https://wiki.example.local/", "description": "Docs"},
+                {"name": "Bad", "url": "javascript:alert(1)", "description": "Must be stripped"},
+            ],
+        },
+        site_path,
+    )
+
+    pw_hash = bcrypt.hashpw(b"pw123", bcrypt.gensalt(rounds=4)).decode("ascii")
+    auth_store = WebAuthStore(auth_path)
+    auth_store.import_accounts(
+        parse_bookstack_tsv(
+            f"admin@example.invalid\tAdmin User\t{pw_hash}\t1\n"
+            f"novak@example.invalid\tTomas Novak\t{pw_hash}\t0\n"
+        )
+    )
+    wg_store = WireGuardStore(wg_path)
+    wg_store.save_profiles(
+        [
+            WireGuardProfile(
+                client_id="w1",
+                name="Tomas Novak",
+                email="novak@example.invalid",
+                address="198.51.100.10",
+                enabled=True,
+                tunnel_name="demo-vpn",
+                conf_text="[Interface]\nPrivateKey = SUPER_SECRET_WG_KEY\n",
+            ),
+            WireGuardProfile(
+                client_id="w_svc",
+                name="Service tunnel",
+                email="",
+                address="198.51.100.99",
+                enabled=True,
+                tunnel_name="demo-vpn",
+                conf_text="[Interface]\nPrivateKey = SVC_KEY\n",
+            ),
+        ]
+    )
+    registry = UserRegistry(users_dir)
+    registry.save_user(
+        UserProfile(
+            user_id="novak",
+            display_name="Tomas Novak",
+            email="novak@example.invalid",
+            worksheet_name="Novak",
+            source="home_assistant",
+            enabled=True,
+        )
+    )
+
+    base_cfg = load_config(ROOT / "server" / "config.example.json")
+    cfg = replace(
+        base_cfg,
+        team=replace(
+            base_cfg.team,
+            users_dir=users_dir,
+            auth_users_path=auth_path,
+            site_config_path=site_path,
+            wireguard_profiles_path=wg_path,
+            cert_assets_dir=cert_dir,
+            login_required=True,
+            session_secret="infranet-test-secret",
+        ),
+    )
+
+    matrix = build_accounts_matrix(auth_store, wg_store, registry, cfg)
+    assert matrix["summary"]["bookstack_total"] == 2
+    assert matrix["summary"]["bookstack_admins"] == 1
+    assert matrix["summary"]["wg_paired"] == 1
+    assert matrix["summary"]["wg_total"] == 2
+    assert matrix["summary"]["dochazka_enrolled"] == 1
+    assert len(matrix["orphan_wg"]) == 1 and matrix["orphan_wg"][0]["name"] == "Service tunnel"
+
+    server = create_server(cfg, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    try:
+        # 1. /cert, /cert/health and whitelisted assets work WITHOUT login
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/cert") as r_cert:
+            cert_html = r_cert.read().decode("utf-8")
+            assert "Infranet" in cert_html
+            assert "Demo Certifikát" in cert_html
+            assert "AA:BB:CC:DD" in cert_html
+            assert "install-ca.cmd" in cert_html
+            assert "javascript:" not in cert_html
+            assert "https://wiki.example.local/" in cert_html
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/cert/health") as r_h:
+            assert json.loads(r_h.read().decode("utf-8")) == {"ok": True}
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/cert/ca.crt") as r_crt:
+            assert b"BEGIN CERTIFICATE" in r_crt.read()
+
+        # Non-whitelisted file and path traversal -> 404
+        for bad in ("/cert/secret.txt", "/cert/..%2fsecret.txt"):
+            with pytest.raises(urllib.error.HTTPError) as e_404:
+                opener.open(f"http://127.0.0.1:{port}{bad}")
+            assert e_404.value.code == 404
+
+        # 2. /accounts requires login (303) and admin role (403 for member)
+        with pytest.raises(urllib.error.HTTPError) as e_redir:
+            opener.open(f"http://127.0.0.1:{port}/accounts")
+        assert e_redir.value.code == 303
+
+        with pytest.raises(urllib.error.HTTPError) as e_u:
+            opener.open(
+                urllib.request.Request(
+                    f"http://127.0.0.1:{port}/login",
+                    data=urllib.parse.urlencode({"identifier": "novak@example.invalid", "password": "pw123"}).encode("utf-8"),
+                    method="POST",
+                )
+            )
+        user_cookie = e_u.value.headers.get("Set-Cookie", "").split(";", 1)[0]
+        with pytest.raises(urllib.error.HTTPError) as e_forb:
+            opener.open(urllib.request.Request(f"http://127.0.0.1:{port}/accounts", headers={"Cookie": user_cookie}))
+        assert e_forb.value.code == 403
+
+        # 3. Admin views /accounts (no key leak!), downloads vpn-conf, and toggles user enabled flag
+        with pytest.raises(urllib.error.HTTPError) as e_a:
+            opener.open(
+                urllib.request.Request(
+                    f"http://127.0.0.1:{port}/login",
+                    data=urllib.parse.urlencode({"identifier": "admin@example.invalid", "password": "pw123"}).encode("utf-8"),
+                    method="POST",
+                )
+            )
+        admin_cookie = e_a.value.headers.get("Set-Cookie", "").split(";", 1)[0]
+
+        with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/accounts", headers={"Cookie": admin_cookie})) as r_acc:
+            acc_html = r_acc.read().decode("utf-8")
+            assert "Správa účtů" in acc_html
+            assert "198.51.100.10" in acc_html
+            assert "Service tunnel" in acc_html
+            assert "SUPER_SECRET_WG_KEY" not in acc_html
+
+        with urllib.request.urlopen(
+            urllib.request.Request(f"http://127.0.0.1:{port}/admin/accounts/vpn-conf?email=novak@example.invalid", headers={"Cookie": admin_cookie})
+        ) as r_wc:
+            assert b"SUPER_SECRET_WG_KEY" in r_wc.read()
+
+        with pytest.raises(urllib.error.HTTPError) as e_tog:
+            opener.open(
+                urllib.request.Request(
+                    f"http://127.0.0.1:{port}/admin/accounts/toggle",
+                    data=urllib.parse.urlencode({"user_id": "novak"}).encode("utf-8"),
+                    headers={"Cookie": admin_cookie},
+                    method="POST",
+                )
+            )
+        assert e_tog.value.code == 303
+        assert registry.get_user("novak").enabled is False
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

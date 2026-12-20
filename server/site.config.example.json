@@ -1,4 +1,5 @@
 {
+  "portal_name": "Infranet",
   "org_name": "DDM P6",
   "portal_url": "https://dochazka.example.local",
   "cert_url": "http://cert.example.local",
@@ -32,5 +33,30 @@
       "Nainstaluj aplikaci WireGuard z Google Play / App Store.",
       "Klepni na + → Naskenovat z QR kódu a zapni přepínač."
     ]
-  }
+  },
+  "cert": {
+    "enabled": true,
+    "title": "Lokální CA Certifikát",
+    "ca_name": "Example Local Root CA",
+    "sha256": "",
+    "crt_filename": "ca.crt",
+    "pem_filename": "ca.pem",
+    "mobileconfig_filename": "ca.mobileconfig",
+    "cmd_filename": "install-ca.cmd",
+    "ps1_filename": "install-ca.ps1",
+    "qr_filename": "qr-cert.svg",
+    "assets_base_url": "/cert"
+  },
+  "services": [
+    {
+      "name": "Infranet",
+      "url": "https://infranet.example.local/",
+      "description": "Docházka, certifikát & správa účtů"
+    },
+    {
+      "name": "Interní Wiki",
+      "url": "https://wiki.example.local/",
+      "description": "BookStack dokumentace"
+    }
+  ]
 }

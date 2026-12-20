@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .accounts import build_accounts_matrix
 from .bundle import enroll_users_from_payload, save_site_config_file
 from .config import VALID_SOURCES, AppConfig, SiteConfig, load_site_config, site_config_to_dict
 from .graph_client import GraphApiError, GraphAuth, GraphClient
@@ -50,6 +51,7 @@ _WEBHOOK_RE = re.compile(r"^/api/webhook/([^/]+)/(checkin|checkout|state)$")
 _USER_SHORTFALL_RE = re.compile(r"^/api/users/([^/]+)/shortfall$")
 _USER_TOPUP_RE = re.compile(r"^/api/users/([^/]+)/topup$")
 _USER_LOG_HOURS_RE = re.compile(r"^/api/users/([^/]+)/log-hours$")
+_CERT_ASSET_RE = re.compile(r"^/cert/([^/]+)$")
 _USER_BACKFILL_CAL_RE = re.compile(r"^/api/users/([^/]+)/backfill-calendar$")
 _USER_DEDUPE_CAL_RE = re.compile(r"^/api/users/([^/]+)/dedupe-calendar$")
 
@@ -224,12 +226,29 @@ class DeviceFlowManager:
                 }
 
 
-def _page_shell(title: str, body: str, session: dict[str, Any] | None = None, show_nav: bool = True) -> bytes:
+def _page_shell(
+    title: str,
+    body: str,
+    session: dict[str, Any] | None = None,
+    show_nav: bool = True,
+    brand_name: str = "Infranet",
+    active_nav: str = "",
+) -> bytes:
     esc_title = html.escape(title)
+    esc_brand = html.escape(brand_name or "Infranet")
     nav_html = ""
     if show_nav:
-        admin_link = "<a href='/admin/plan'>Plán &amp; nastavení</a>" if (session is None or session.get("is_admin")) else ""
-        user_box = ""
+        def _nav_link(href: str, label: str, key: str) -> str:
+            cls = " class='active'" if active_nav == key else ""
+            return f"<a href='{href}'{cls}>{label}</a>"
+
+        is_admin = session is None or bool(session.get("is_admin"))
+        admin_links = (
+            _nav_link("/accounts", "Správa účtů", "accounts")
+            + _nav_link("/admin/plan", "Nastavení", "admin")
+            if is_admin
+            else ""
+        )
         if session is not None:
             uname = html.escape(str(session.get("name") or session.get("email") or ""))
             user_box = (
@@ -238,45 +257,62 @@ def _page_shell(title: str, body: str, session: dict[str, Any] | None = None, sh
                 f"<form method='post' action='/logout' style='margin:0'><button class='btn secondary' type='submit' style='padding:0.25rem 0.6rem;font-size:0.85rem'>Odhlásit</button></form>"
                 f"</span>"
             )
+        else:
+            user_box = (
+                "<span style='margin-left:auto'>"
+                "<a class='btn secondary' href='/login' style='padding:0.25rem 0.65rem;font-size:0.85rem'>Přihlásit se</a>"
+                "</span>"
+            )
         nav_html = (
             "<nav>"
-            "<strong>DDM P6 Docházka</strong>"
-            "<a href='/'>Přehled &amp; zápis</a>"
-            "<a href='/enroll'>Registrace</a>"
-            f"{admin_link}"
-            f"{user_box}"
-            "</nav>"
+            f"<strong class='brand'>{esc_brand}</strong>"
+            + _nav_link("/", "Docházka", "dashboard")
+            + _nav_link("/enroll", "Registrace", "enroll")
+            + _nav_link("/cert", "Certifikát &amp; síť", "cert")
+            + admin_links
+            + user_box
+            + "</nav>"
         )
     doc = f"""<!doctype html>
 <html lang="cs">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{esc_title} – DDM P6 Docházka Sync</title>
+  <title>{esc_title} – {esc_brand}</title>
   <style>
     :root {{ color-scheme: light dark; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }}
-    body {{ max-width: 920px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }}
+    body {{ max-width: 1020px; margin: 1.75rem auto; padding: 0 1rem; line-height: 1.5; }}
     h1, h2 {{ margin-top: 0; }}
     .card {{ border: 1px solid #8884; border-radius: 10px; padding: 1.25rem; margin-bottom: 1.25rem; }}
-    .btn {{ display: inline-block; padding: 0.55rem 1rem; border-radius: 6px; border: 1px solid #0b5ed7; background: #0d6efd; color: #fff; text-decoration: none; cursor: pointer; font-weight: 600; }}
+    .btn {{ display: inline-block; padding: 0.55rem 1rem; border-radius: 6px; border: 1px solid #0b5ed7; background: #0d6efd; color: #fff; text-decoration: none; cursor: pointer; font-weight: 600; font-size: 0.95rem; }}
     .btn.secondary {{ background: transparent; color: #0d6efd; }}
-    .badge {{ display: inline-block; padding: 0.15rem 0.5rem; border-radius: 999px; font-size: 0.85rem; border: 1px solid #8885; }}
+    .btn.sm {{ padding: 0.25rem 0.6rem; font-size: 0.82rem; }}
+    .badge {{ display: inline-block; padding: 0.15rem 0.5rem; border-radius: 999px; font-size: 0.82rem; border: 1px solid #8885; }}
     .ok {{ background: #19875422; border-color: #198754; color: #198754; }}
     .warn {{ background: #ffc10722; border-color: #d39e00; color: #9c7400; }}
     .err {{ background: #dc354522; border-color: #dc3545; color: #dc3545; }}
-    table {{ width: 100%; border-collapse: collapse; font-size: 0.95rem; }}
-    th, td {{ text-align: left; padding: 0.5rem; border-bottom: 1px solid #8883; }}
+    table {{ width: 100%; border-collapse: collapse; font-size: 0.92rem; }}
+    th, td {{ text-align: left; padding: 0.5rem; border-bottom: 1px solid #8883; vertical-align: top; }}
     label {{ display: block; font-weight: 600; margin-top: 0.9rem; }}
     input, select, textarea {{ width: 100%; box-sizing: border-box; padding: 0.5rem; margin-top: 0.25rem; border: 1px solid #8886; border-radius: 6px; font: inherit; }}
-    pre {{ background: #8881; padding: 0.75rem; border-radius: 6px; overflow-x: auto; font-size: 0.85rem; }}
+    pre {{ background: #8881; padding: 0.75rem; border-radius: 6px; overflow-x: auto; font-size: 0.85rem; margin: 0.4rem 0; }}
     .code-box {{ font-size: 1.5rem; font-weight: 700; letter-spacing: 0.15em; padding: 0.6rem 1rem; display: inline-block; border: 2px dashed #0d6efd; border-radius: 8px; margin: 0.5rem 0; }}
-    nav {{ margin-bottom: 1.5rem; display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; }}
+    nav {{ margin-bottom: 1.5rem; padding-bottom: 0.75rem; border-bottom: 1px solid #8883; display: flex; gap: 0.85rem; align-items: center; flex-wrap: wrap; }}
+    nav .brand {{ font-size: 1.15rem; margin-right: 0.5rem; letter-spacing: -0.02em; }}
+    nav a {{ text-decoration: none; padding: 0.25rem 0.55rem; border-radius: 6px; color: inherit; }}
+    nav a.active {{ background: #0d6efd22; color: #0d6efd; font-weight: 600; }}
     .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.75rem; }}
+    .stats {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0.75rem; margin-bottom: 1.25rem; }}
+    .stat {{ border: 1px solid #8884; border-radius: 10px; padding: 0.85rem 1rem; }}
+    .stat .num {{ font-size: 1.5rem; font-weight: 700; line-height: 1.2; }}
+    .cmd-row {{ display: flex; gap: 0.5rem; align-items: stretch; margin-bottom: 0.6rem; }}
+    .cmd-row pre {{ flex: 1; margin: 0; font-size: 0.82rem; }}
     .checks {{ display: flex; gap: 1.25rem; align-items: center; margin-top: 0.75rem; flex-wrap: wrap; }}
     .checks label {{ display: flex; gap: 0.4rem; align-items: center; font-weight: 500; margin-top: 0; cursor: pointer; }}
     .checks input {{ width: auto; margin-top: 0; }}
     details.card summary, details.adv summary {{ cursor: pointer; font-weight: 600; list-style-position: inside; }}
     details.adv {{ margin-top: 1rem; padding: 0.75rem 1rem; border: 1px dashed #8885; border-radius: 8px; }}
+    .table-wrap {{ overflow-x: auto; }}
     small.muted {{ opacity: 0.75; }}
   </style>
 </head>
@@ -537,6 +573,7 @@ def create_server(
     shared_plan_path = cfg.team.shared_plan_path or (cfg.team.users_dir.parent / "shared_ideal_week.xlsx")
     site_config_path = cfg.team.site_config_path or (cfg.team.users_dir.parent / "site_config.json")
     wg_profiles_path = cfg.team.wireguard_profiles_path or (cfg.team.users_dir.parent / "wireguard_profiles.json")
+    cert_assets_dir = cfg.team.cert_assets_dir
     auth_store = WebAuthStore(auth_users_path)
     wg_store = WireGuardStore(wg_profiles_path)
     session_secret = cfg.team.session_secret or cfg.team.enroll_code or secrets.token_hex(24)
@@ -609,9 +646,21 @@ def create_server(
             self.end_headers()
             self.wfile.write(payload)
 
-        def _send_html(self, status: int, title: str, body: str, show_nav: bool = True) -> None:
+        def _send_html(
+            self,
+            status: int,
+            title: str,
+            body: str,
+            show_nav: bool = True,
+            active_nav: str = "",
+        ) -> None:
             sess = self._current_session()
-            self._send_bytes(status, "text/html; charset=utf-8", _page_shell(title, body, session=sess, show_nav=show_nav))
+            brand = self._site_config().portal_name or "Infranet"
+            self._send_bytes(
+                status,
+                "text/html; charset=utf-8",
+                _page_shell(title, body, session=sess, show_nav=show_nav, brand_name=brand, active_nav=active_nav),
+            )
 
         def _send_json(self, status: int, data: dict[str, Any]) -> None:
             payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -638,6 +687,24 @@ def create_server(
             if path == "/healthz":
                 users = registry.list_users()
                 self._send_json(HTTPStatus.OK, {"status": "ok", "users": len(users)})
+                return
+
+            if path == "/cert":
+                self._handle_cert_portal()
+                return
+
+            if path == "/cert/health":
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    "application/json; charset=utf-8",
+                    b'{"ok":true}',
+                    extra_headers={"Access-Control-Allow-Origin": "*"},
+                )
+                return
+
+            m_asset = _CERT_ASSET_RE.match(path)
+            if m_asset:
+                self._handle_cert_asset(m_asset.group(1))
                 return
 
             if path == "/login":
@@ -683,6 +750,15 @@ def create_server(
                 self._handle_enroll_template_json()
                 return
 
+            if path == "/accounts":
+                self._handle_accounts_page()
+                return
+
+            if path == "/admin/accounts/vpn-conf":
+                email_param = query.get("email", [""])[0]
+                self._handle_admin_account_vpn_conf(email_param)
+                return
+
             if path == "/admin/plan":
                 self._handle_admin_plan_form()
                 return
@@ -698,6 +774,24 @@ def create_server(
         def do_POST(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
+
+            if path == "/cert":
+                self._handle_cert_portal()
+                return
+
+            if path == "/cert/health":
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    "application/json; charset=utf-8",
+                    b'{"ok":true}',
+                    extra_headers={"Access-Control-Allow-Origin": "*"},
+                )
+                return
+
+            m_asset = _CERT_ASSET_RE.match(path)
+            if m_asset:
+                self._handle_cert_asset(m_asset.group(1))
+                return
 
             if path == "/login":
                 self._handle_login_submit()
@@ -732,6 +826,15 @@ def create_server(
                 self._handle_enroll_import_api()
                 return
 
+            if path == "/accounts":
+                self._handle_accounts_page()
+                return
+
+            if path == "/admin/accounts/vpn-conf":
+                email_param = query.get("email", [""])[0]
+                self._handle_admin_account_vpn_conf(email_param)
+                return
+
             if path == "/admin/plan":
                 if not self._require_login_html("/admin/plan"):
                     return
@@ -748,6 +851,12 @@ def create_server(
                 if not self._require_login_html("/admin/plan"):
                     return
                 self._handle_admin_generate_config()
+                return
+
+            if path == "/admin/accounts/toggle":
+                if not self._require_login_html("/accounts"):
+                    return
+                self._handle_admin_account_toggle()
                 return
 
             m_pkce_start = _ENROLL_PKCE_START_RE.match(path)
@@ -786,6 +895,364 @@ def create_server(
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
+        def _cert_asset_whitelist(self, site: SiteConfig) -> dict[str, tuple[str, str]]:
+            c = site.cert
+            return {
+                c.crt_filename: ("application/x-x509-ca-cert", f'attachment; filename="{c.crt_filename}"'),
+                c.pem_filename: ("application/x-pem-file", f'attachment; filename="{c.pem_filename}"'),
+                c.mobileconfig_filename: ("application/x-apple-aspen-config", f'attachment; filename="{c.mobileconfig_filename}"'),
+                c.cmd_filename: ("application/octet-stream", f'attachment; filename="{c.cmd_filename}"'),
+                c.ps1_filename: ("text/plain; charset=utf-8", ""),
+                c.qr_filename: ("image/svg+xml", ""),
+            }
+
+        def _handle_cert_asset(self, filename: str) -> None:
+            if not filename or "/" in filename or "\\" in filename or ".." in filename:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+            site = self._site_config()
+            whitelist = self._cert_asset_whitelist(site)
+            if filename not in whitelist:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+            if cert_assets_dir is None or not cert_assets_dir.is_dir():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "cert assets directory not configured"})
+                return
+            target = (cert_assets_dir / filename).resolve()
+            try:
+                target.relative_to(cert_assets_dir.resolve())
+            except ValueError:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+            if not target.is_file():
+                # Fallback: if pem requested, serve crt content
+                if filename == site.cert.pem_filename:
+                    alt = (cert_assets_dir / site.cert.crt_filename).resolve()
+                    if alt.is_file():
+                        target = alt
+                    else:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "asset not found"})
+                        return
+                else:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "asset not found"})
+                    return
+            ctype, disp = whitelist[filename]
+            extra = {"Content-Disposition": disp} if disp else None
+            self._send_bytes(HTTPStatus.OK, ctype, target.read_bytes(), extra_headers=extra)
+
+        def _handle_cert_portal(self) -> None:
+            site = self._site_config()
+            c = site.cert
+            base = c.assets_base_url.rstrip("/") or "/cert"
+            crt_rel = f"{base}/{c.crt_filename}"
+            pem_rel = f"{base}/{c.pem_filename}"
+            mob_rel = f"{base}/{c.mobileconfig_filename}"
+            cmd_rel = f"{base}/{c.cmd_filename}"
+            ps1_rel = f"{base}/{c.ps1_filename}"
+            qr_rel = f"{base}/{c.qr_filename}"
+
+            host_raw = (self.headers.get("Host") or "localhost").strip()
+            cert_origin = _safe_http_url(site.cert_url) or f"http://{host_raw}"
+            crt_full = _safe_http_url(site.cert_crt_url) or f"{cert_origin}{crt_rel}"
+            crt_esc = html.escape(crt_full)
+
+            has_qr = bool(cert_assets_dir and (cert_assets_dir / c.qr_filename).is_file())
+            deb_cmd = f"sudo curl -fsSL {crt_full} -o /usr/local/share/ca-certificates/{c.crt_filename} && sudo update-ca-certificates"
+            fed_cmd = f"sudo curl -fsSL {crt_full} -o /etc/pki/ca-trust/source/anchors/{c.crt_filename} && sudo update-ca-trust"
+            arch_cmd = f"sudo curl -fsSL {crt_full} -o /etc/ca-certificates/trust-source/anchors/{c.crt_filename} && sudo trust extract-compat"
+            ps_cmd = (
+                f'curl.exe -fsSL {crt_full} -o "$env:TEMP\\{c.crt_filename}"; '
+                f'Import-Certificate -FilePath "$env:TEMP\\{c.crt_filename}" -CertStoreLocation Cert:\\CurrentUser\\Root; '
+                f'[IO.File]::Delete("$env:TEMP\\{c.crt_filename}")'
+            )
+
+            def _cmd_box(label: str, cmd: str) -> str:
+                esc_c = html.escape(cmd)
+                return (
+                    f"<small class='muted'>{html.escape(label)}</small>"
+                    f"<div class='cmd-row'><pre><code>{esc_c}</code></pre>"
+                    "<button type='button' class='btn secondary sm copy-btn' data-copy='" + html.escape(cmd, quote=True) + "'>Kopírovat</button></div>"
+                )
+
+            qr_section = (
+                "<details class='card'><summary>QR kód pro mobil</summary>"
+                f"<p style='text-align:center'><img src='{html.escape(qr_rel)}' alt='QR kód certifikátu' style='max-width:220px;border-radius:8px;background:#fff;padding:8px'></p>"
+                "</details>"
+                if has_qr
+                else ""
+            )
+
+            sha_html = (
+                f"<div class='cmd-row'><pre><code>{html.escape(c.sha256)}</code></pre>"
+                f"<button type='button' class='btn secondary sm copy-btn' data-copy='{html.escape(c.sha256, quote=True)}'>Kopírovat</button></div>"
+                if c.sha256
+                else "<p><small class='muted'>Otisk SHA-256 není v site_config.json vyplněn.</small></p>"
+            )
+
+            services_rows: list[str] = []
+            for svc in site.services:
+                safe_u = _safe_http_url(svc.url)
+                if not safe_u:
+                    continue
+                services_rows.append(
+                    f"<tr><td><a href='{html.escape(safe_u)}' target='_blank' rel='noopener'><strong>{html.escape(svc.name)}</strong></a></td>"
+                    f"<td><code>{html.escape(safe_u)}</code></td>"
+                    f"<td><small class='muted'>{html.escape(svc.description)}</small></td></tr>"
+                )
+            services_section = (
+                "<details class='card'><summary>Lokální služby</summary>"
+                "<div class='table-wrap'><table><thead><tr><th>Služba</th><th>Adresa</th><th>Popis</th></tr></thead>"
+                f"<tbody>{''.join(services_rows)}</tbody></table></div></details>"
+                if services_rows
+                else ""
+            )
+
+            vpn_section = _build_connection_card(site)
+
+            body = (
+                "<div class='card' style='display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap'>"
+                f"<div><h1 style='margin-bottom:0.25rem'>{html.escape(c.title)}</h1>"
+                f"<small class='muted'>{html.escape(site.org_name)} · CA: <strong>{html.escape(c.ca_name)}</strong></small></div>"
+                "<span id='https-badge' class='badge warn' style='cursor:pointer' title='Klikni pro ověření HTTPS'>Ověřuji HTTPS…</span>"
+                "</div>"
+                "<div class='card'>"
+                "<h2>Instalace na jedno kliknutí</h2>"
+                "<div style='display:flex;gap:0.75rem;flex-wrap:wrap;margin-bottom:0.75rem'>"
+                f"<a class='btn' id='btn-win' href='{html.escape(cmd_rel)}'>⬇ Windows (jednorázový skript .cmd)</a>"
+                f"<a class='btn secondary' id='btn-apple' href='{html.escape(mob_rel)}'>⬇ macOS / iOS (.mobileconfig)</a>"
+                "</div>"
+                "<p style='margin:0'><small class='muted'>Po instalaci restartuj prohlížeč. Na iOS navíc zapni důvěryhodnost v <em>Nastavení → Obecné → Informace → Nastavení důvěryhodnosti certifikátů</em>.</small></p>"
+                "</div>"
+                "<div class='card'>"
+                "<h2>Linux (zkopíruj a spusť)</h2>"
+                + _cmd_box("Debian / Ubuntu", deb_cmd)
+                + _cmd_box("Fedora / RHEL", fed_cmd)
+                + _cmd_box("Arch Linux", arch_cmd)
+                + "</div>"
+                "<details class='card'><summary>Další možnosti instalace (Android, PowerShell, ruční .crt / .pem)</summary>"
+                f"<p><strong>Android:</strong> stáhni <a href='{html.escape(crt_rel)}'>{html.escape(c.crt_filename)}</a> → <em>Nastavení → Zabezpečení → Šifrování a pověření → Nainstalovat certifikát → Certifikát CA</em>.</p>"
+                + _cmd_box("Windows PowerShell", ps_cmd)
+                + f"<p><strong>Ruční stažení:</strong> "
+                f"<a href='{html.escape(crt_rel)}'>{html.escape(c.crt_filename)}</a> · "
+                f"<a href='{html.escape(pem_rel)}'>{html.escape(c.pem_filename)}</a> · "
+                f"<a href='{html.escape(ps1_rel)}'>{html.escape(c.ps1_filename)}</a></p>"
+                f"<p><small class='muted'>Přímá adresa CA: <code>{crt_esc}</code></small></p>"
+                "</details>"
+                f"{qr_section}"
+                "<details class='card'><summary>Technické údaje certifikátu</summary>"
+                f"<p><strong>Název CA:</strong> {html.escape(c.ca_name)}</p>"
+                "<p style='margin-bottom:0.25rem'><strong>SHA-256 otisk:</strong></p>"
+                f"{sha_html}"
+                "</details>"
+                f"{services_section}"
+                f"{vpn_section}"
+                "<script>"
+                "(function(){"
+                "document.querySelectorAll('.copy-btn').forEach(b=>b.addEventListener('click',async()=>{"
+                "try{await navigator.clipboard.writeText(b.dataset.copy||'');const t=b.textContent;b.textContent='Zkopírováno ✓';setTimeout(()=>b.textContent=t,1500);}catch(e){}}));"
+                "const ua=navigator.userAgent||'';"
+                "if(/iPhone|iPad|Macintosh/.test(ua)){const a=document.getElementById('btn-apple');const w=document.getElementById('btn-win');if(a&&w){a.classList.remove('secondary');w.classList.add('secondary');}}"
+                "const badge=document.getElementById('https-badge');"
+                "async function checkHttps(){try{const u='https://'+location.host+'/cert/health';"
+                "const r=await fetch(u,{cache:'no-store'});if(r.ok){badge.className='badge ok';badge.textContent='✓ HTTPS důvěryhodné';return;}}catch(e){}"
+                "badge.className='badge warn';badge.textContent='⚠ HTTPS není ověřeno';}"
+                "if(badge){badge.addEventListener('click',checkHttps);checkHttps();}"
+                "})();"
+                "</script>"
+            )
+            self._send_html(HTTPStatus.OK, "Certifikát & síť", body, show_nav=True, active_nav="cert")
+
+        def _handle_accounts_page(self) -> None:
+            sess = self._current_session()
+            if self._is_login_active() and (sess is None or not sess.get("is_admin")):
+                self._send_html(
+                    HTTPStatus.FORBIDDEN,
+                    "Přístup odepřen",
+                    "<div class='card'><h1>Přístup odepřen</h1><p>Správa účtů je dostupná pouze administrátorům.</p></div>",
+                    active_nav="accounts",
+                )
+                return
+
+            matrix = build_accounts_matrix(auth_store, wg_store, registry, cfg, shared_plan_path=shared_plan_path)
+            s = matrix["summary"]
+
+            stats_html = (
+                "<div class='stats'>"
+                f"<div class='stat'><small class='muted'>BookStack účty</small><div class='num'>{s['bookstack_total']}</div><small class='muted'>{s['bookstack_admins']} adminů</small></div>"
+                f"<div class='stat'><small class='muted'>WireGuard VPN</small><div class='num'>{s['wg_paired']} / {s['bookstack_total']}</div><small class='muted'>celkem {s['wg_total']} profilů</small></div>"
+                f"<div class='stat'><small class='muted'>Docházka</small><div class='num'>{s['dochazka_enrolled']} / {s['bookstack_total']}</div><small class='muted'>zaregistrováno</small></div>"
+                f"<div class='stat'><small class='muted'>Microsoft 365</small><div class='num'>{s['m365_connected']} / {s['dochazka_enrolled']}</div><small class='muted'>napojeno</small></div>"
+                f"<div class='stat'><small class='muted'>Plán směn (.xlsx)</small><div class='num'>{s['plan_paired']} / {s['bookstack_total']}</div><small class='muted'>{s['plan_sheets_total']} listů</small></div>"
+                "</div>"
+            )
+
+            m365_labels = {
+                "own_ok": "<span class='badge ok'>Vlastní OK</span>",
+                "own_missing": "<span class='badge warn'>Vlastní čeká</span>",
+                "shared_ok": "<span class='badge ok'>Sdílený OK</span>",
+                "shared_missing": "<span class='badge warn'>Sdílený čeká</span>",
+                "none": "<span class='badge'>—</span>",
+            }
+            default_src = cfg.team.allowed_sources[0] if cfg.team.allowed_sources else "home_assistant"
+            default_auth = "shared" if cfg.team.shared_auth_user_id else "own"
+
+            rows_html: list[str] = []
+            for row in matrix["rows"]:
+                name_esc = html.escape(row["name"])
+                email_esc = html.escape(row["email"])
+                adm_badge = " <span class='badge ok'>Admin</span>" if row["is_admin"] else ""
+                user_cell = f"<strong>{name_esc}</strong>{adm_badge}<br><small class='muted'>{email_esc}</small>"
+
+                wg = row["wg"]
+                if wg:
+                    wg_cls = "ok" if wg["enabled"] else "err"
+                    wg_cell = f"<span class='badge {wg_cls}'>OK</span><br><small class='muted'><code>{html.escape(wg['address'])}</code> ({html.escape(wg['name'])})</small>"
+                else:
+                    wg_cell = "<span class='badge warn'>Chybí</span>"
+
+                u = row["user"]
+                if u:
+                    u_cls = "ok" if u["enabled"] else "err"
+                    u_state = "Aktivní" if u["enabled"] else "Vypnuto"
+                    ha_info = " · HA ✓" if u["ha_entity_id"] else " · HA —"
+                    u_cell = (
+                        f"<span class='badge {u_cls}'>{u_state}</span> <code>{html.escape(u['user_id'])}</code>"
+                        f"<br><small class='muted'>{html.escape(u['source'])}{ha_info}</small>"
+                    )
+                else:
+                    u_cell = "<span class='badge'>Neregistrován</span>"
+
+                m365_cell = m365_labels.get(row["m365_status"], "<span class='badge'>—</span>")
+
+                if row["plan_sheet"]:
+                    w_txt = f" ({u['weekly_hours_target']:g} h/t)" if (u and u.get("weekly_hours_target")) else ""
+                    plan_cell = f"<span class='badge ok'>{html.escape(row['plan_sheet'])}</span><small class='muted'>{html.escape(w_txt)}</small>"
+                else:
+                    plan_cell = "<span class='badge warn'>Chybí</span>"
+
+                actions: list[str] = []
+                ws_val = row["plan_sheet"] or row["suggested_user_id"]
+                auth_val = u["auth_mode"] if u else default_auth
+                src_val = u["source"] if u else default_src
+                ha_val = u["ha_entity_id"] if u else ""
+                actions.append(
+                    "<form method='post' action='/admin/generate-config' style='display:inline;margin:0'>"
+                    f"<input type='hidden' name='bookstack_email' value='{email_esc}'>"
+                    f"<input type='hidden' name='user_id' value='{html.escape(row['suggested_user_id'])}'>"
+                    f"<input type='hidden' name='display_name' value='{name_esc}'>"
+                    f"<input type='hidden' name='worksheet_name' value='{html.escape(ws_val)}'>"
+                    f"<input type='hidden' name='source' value='{html.escape(src_val)}'>"
+                    f"<input type='hidden' name='auth_mode' value='{html.escape(auth_val)}'>"
+                    f"<input type='hidden' name='ha_entity_id' value='{html.escape(ha_val)}'>"
+                    "<input type='hidden' name='include_site' value='1'>"
+                    "<input type='hidden' name='include_wifi_password' value='1'>"
+                    "<input type='hidden' name='include_vpn_profile' value='1'>"
+                    "<input type='hidden' name='include_enroll_code' value='1'>"
+                    "<button type='submit' class='btn sm'>📦 .enroll.json</button></form>"
+                )
+                if wg:
+                    actions.append(
+                        f"<a class='btn secondary sm' href='/admin/accounts/vpn-conf?email={urllib.parse.quote(row['email'])}'>🔐 .conf</a>"
+                    )
+                if u:
+                    actions.append(
+                        f"<a class='btn secondary sm' href='/enroll/{urllib.parse.quote(u['user_id'])}'>Profil</a>"
+                    )
+                    tog_label = "Vypnout" if u["enabled"] else "Zapnout"
+                    actions.append(
+                        "<form method='post' action='/admin/accounts/toggle' style='display:inline;margin:0'>"
+                        f"<input type='hidden' name='user_id' value='{html.escape(u['user_id'])}'>"
+                        f"<button type='submit' class='btn secondary sm'>{tog_label}</button></form>"
+                    )
+                actions_cell = "<div style='display:flex;gap:0.3rem;flex-wrap:wrap'>" + "".join(actions) + "</div>"
+
+                rows_html.append(
+                    f"<tr><td>{user_cell}</td><td>{wg_cell}</td><td>{u_cell}</td>"
+                    f"<td>{m365_cell}</td><td>{plan_cell}</td><td>{actions_cell}</td></tr>"
+                )
+
+            orphan_parts: list[str] = []
+            if matrix["orphan_wg"]:
+                items = "".join(
+                    f"<li><strong>{html.escape(p['name'])}</strong> (<code>{html.escape(p['address'])}</code>)</li>"
+                    for p in matrix["orphan_wg"]
+                )
+                orphan_parts.append(f"<p><strong>WireGuard profily bez BookStack účtu:</strong></p><ul>{items}</ul>")
+            if matrix["orphan_users"]:
+                items = "".join(
+                    f"<li><code>{html.escape(u['user_id'])}</code> ({html.escape(u['display_name'] or u['worksheet_name'])})</li>"
+                    for u in matrix["orphan_users"]
+                )
+                orphan_parts.append(f"<p><strong>Docházka profily bez BookStack účtu:</strong></p><ul>{items}</ul>")
+            orphan_html = (
+                "<details class='card' style='border-color:#d39e00'><summary>⚠️ Nespárované / servisní záznamy "
+                f"({len(matrix['orphan_wg']) + len(matrix['orphan_users'])})</summary>{''.join(orphan_parts)}</details>"
+                if orphan_parts
+                else ""
+            )
+
+            sync_help = (
+                "<details class='card'><summary>🔄 Jak synchronizovat nové účty z BookStacku a WireGuardu</summary>"
+                "<p>Po přidání nového kolegy do BookStacku spusť na serveru:</p>"
+                "<pre>bash server/scripts/sync-bookstack-users.sh\n"
+                "bash server/scripts/sync-wireguard-users.sh</pre>"
+                "<p><small class='muted'>Pro správu certifikátu, VPN nastavení, sdíleného plánu .xlsx a ručního generátoru pokračuj do <a href='/admin/plan'>Nastavení</a>.</small></p>"
+                "</details>"
+            )
+
+            body = (
+                "<div class='card'>"
+                "<h1>Správa účtů &amp; párování přístupů</h1>"
+                "<p><small class='muted'>Jednotný přehled napříč BookStack, WireGuard VPN, Docházkou, Microsoft 365 a plánem směn.</small></p>"
+                f"{stats_html}"
+                "<div class='table-wrap'>"
+                "<table><thead><tr><th>Uživatel (BookStack)</th><th>WireGuard VPN</th><th>Docházka</th><th>M365</th><th>Plán směn</th><th>Akce</th></tr></thead>"
+                f"<tbody>{''.join(rows_html) if rows_html else '<tr><td colspan=\"6\">Zatím nejsou importované žádné BookStack účty.</td></tr>'}</tbody></table>"
+                "</div></div>"
+                f"{orphan_html}"
+                f"{sync_help}"
+            )
+            self._send_html(HTTPStatus.OK, "Správa účtů", body, active_nav="accounts")
+
+        def _handle_admin_account_vpn_conf(self, raw_email: str) -> None:
+            sess = self._current_session()
+            if self._is_login_active() and (sess is None or not sess.get("is_admin")):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "admin required"})
+                return
+            email_val = (raw_email or "").strip().lower()
+            wg_prof = wg_store.find_for_user(email=email_val) if email_val else None
+            if wg_prof is None or not wg_prof.conf_text.strip():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "wireguard profile not found"})
+                return
+            site = self._site_config()
+            tunnel = sanitize_tunnel_name(site.vpn.tunnel_name or wg_prof.tunnel_name)
+            user_tag = sanitize_tunnel_name(wg_prof.name, default=tunnel)
+            self._send_bytes(
+                HTTPStatus.OK,
+                "text/plain; charset=utf-8",
+                (wg_prof.conf_text.strip() + "\n").encode("utf-8"),
+                extra_headers={"Content-Disposition": f'attachment; filename="{tunnel}-{user_tag}.conf"'},
+            )
+
+        def _handle_admin_account_toggle(self) -> None:
+            sess = self._current_session()
+            if self._is_login_active() and (sess is None or not sess.get("is_admin")):
+                self._send_html(HTTPStatus.FORBIDDEN, "Přístup odepřen", "<div class='card'><h1>Přístup odepřen</h1></div>", active_nav="accounts")
+                return
+            try:
+                raw_body = self._read_body(max_bytes=4096).decode("utf-8")
+                form = urllib.parse.parse_qs(raw_body, keep_blank_values=True)
+                uid = validate_user_id((form.get("user_id") or [""])[0])
+            except (UnicodeDecodeError, ValueError):
+                self._send_html(HTTPStatus.BAD_REQUEST, "Neplatné ID", "<div class='card'><h1>Neplatné ID uživatele</h1></div>", active_nav="accounts")
+                return
+            existing = registry.get_user(uid)
+            if existing is not None:
+                registry.set_enabled(uid, not existing.enabled)
+            self.send_response(HTTPStatus.SEE_OTHER)
+            self.send_header("Location", "/accounts")
+            self.end_headers()
+
         def _handle_login_form(self, error_msg: str = "", next_url: str = "/", status: int = HTTPStatus.OK) -> None:
             site = self._site_config()
             err_html = f"<div class='card' style='border-color:#dc3545'><strong>Chyba:</strong> {html.escape(error_msg)}</div>" if error_msg else ""
@@ -812,6 +1279,7 @@ def create_server(
                 "<p style='margin-top:1.25rem'><button class='btn' type='submit' style='width:100%'>Přihlásit se</button></p>"
                 "</form>"
                 "</div>"
+                "<p style='text-align:center;margin:0.75rem 0'><a href='/cert'>🔐 Instalace HTTPS certifikátu &amp; lokální síť →</a></p>"
                 f"{conn_card}"
                 "</div>"
             )
@@ -1031,7 +1499,7 @@ def create_server(
                 "</form>"
                 "</div>"
             )
-            self._send_html(status, "Plán & nastavení", body)
+            self._send_html(status, "Plán & nastavení", body, active_nav="admin")
 
         def _handle_admin_generate_config(self) -> None:
             sess = self._current_session()
@@ -1553,7 +2021,7 @@ def create_server(
                 f"{conn_card}"
                 f"{notif_script}"
             )
-            self._send_html(HTTPStatus.OK, "Přehled týmu", body)
+            self._send_html(HTTPStatus.OK, "Přehled týmu", body, active_nav="dashboard")
 
         def _handle_enroll_form(self, error_msg: str = "", status: int = HTTPStatus.OK) -> None:
             ha_entities = _safe_try_ha_entities(cfg)
@@ -1725,7 +2193,7 @@ def create_server(
                 f"{import_card}"
                 f"{conn_card}"
             )
-            self._send_html(status, "Přihlášení člena týmu", body)
+            self._send_html(status, "Přihlášení člena týmu", body, active_nav="enroll")
 
         def _handle_enroll_template_json(self) -> None:
             if not self._require_login_api():

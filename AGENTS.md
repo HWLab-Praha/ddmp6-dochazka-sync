@@ -187,6 +187,7 @@ From the `inspect` output:
 | `server/src/dochazka/users.py` | Multi-user `UserRegistry` under `data/users/<user_id>/`, `USER_ID_RE` validation (blocks path traversal), `build_user_config`. |
 | `server/src/dochazka/web_auth.py` | BookStack bcrypt (`$2y$`/`$2b$`) password verification, `WebAuthStore`, HMAC-SHA256 signed session cookies. |
 | `server/src/dochazka/web.py` | Stdlib `ThreadingHTTPServer`: BookStack login screen (`/login`), dynamic WireGuard VPN / CA cert card from `data/site_config.json`, config-file enrollment (`/enroll/import`, `/api/enroll/import`, `/enroll/template.json`), admin shared `.xlsx` plan & `site_config.json` upload (`/admin/plan`, `/admin/site`), shared M365 auth option on `/enroll`, quick manual hours entry (`/`), `/api/users/<id>/log-hours`, `/shortfall`, `/topup`, `/backfill-calendar`, `/dedupe-calendar`, NFC, webhooks, `/healthz`. |
+| `server/src/dochazka/accounts.py` | Infranet cross-service pairing matrix (`BookStack <-> WireGuard <-> Docházka <-> M365 <-> Plan`, orphan detection). |
 | `server/src/dochazka/wireguard.py` | `WireGuardStore`, diacritic-insensitive BookStack ↔ WireGuard matching, tunnel-name sanitization (`chmod 0600`). |
 | `server/scripts/sync-wireguard-users.sh` | Idempotent host sync of BookStack accounts (`data/auth_users.json`) to `wg-easy` clients + private `data/wireguard_profiles.json` (`chmod 0600`). |
 | `server/scripts/sync-bookstack-users.sh` | One-command sync of BookStack bcrypt hashes (never prints hashes or DB creds) into `data/auth_users.json`. |

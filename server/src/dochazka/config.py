@@ -114,7 +114,30 @@ class VpnConfig:
 
 
 @dataclass
+class ServiceLink:
+    name: str
+    url: str
+    description: str = ""
+
+
+@dataclass
+class CertPortalConfig:
+    enabled: bool = False
+    title: str = "Lokální CA Certifikát"
+    ca_name: str = "Local Root CA"
+    sha256: str = ""
+    crt_filename: str = "ca.crt"
+    pem_filename: str = "ca.pem"
+    mobileconfig_filename: str = "ca.mobileconfig"
+    cmd_filename: str = "install-ca.cmd"
+    ps1_filename: str = "install-ca.ps1"
+    qr_filename: str = "qr-cert.svg"
+    assets_base_url: str = "/cert"
+
+
+@dataclass
 class SiteConfig:
+    portal_name: str = "Infranet"
     org_name: str = "DDM P6"
     portal_url: str = ""
     cert_url: str = ""
@@ -125,6 +148,8 @@ class SiteConfig:
     local_wifi_name: str = ""
     local_wifi_password: str = ""
     vpn: VpnConfig = field(default_factory=VpnConfig)
+    cert: CertPortalConfig = field(default_factory=CertPortalConfig)
+    services: list[ServiceLink] = field(default_factory=list)
 
 
 @dataclass
@@ -142,6 +167,7 @@ class TeamConfig:
     shared_plan_path: Path | None = None
     site_config_path: Path | None = None
     wireguard_profiles_path: Path | None = None
+    cert_assets_dir: Path | None = None
 
 
 @dataclass
@@ -242,7 +268,37 @@ def parse_site_config(raw: dict[str, Any]) -> SiteConfig:
         steps_linux=_clean_str_list(vpn_raw.get("steps_linux")),
         steps_mobile=_clean_str_list(vpn_raw.get("steps_mobile")),
     )
+    cert_raw = data.get("cert") if isinstance(data.get("cert"), dict) else {}
+    cert_cfg = CertPortalConfig(
+        enabled=_parse_bool(cert_raw.get("enabled", False), default=False),
+        title=str(cert_raw.get("title", "Lokální CA Certifikát")).strip() or "Lokální CA Certifikát",
+        ca_name=str(cert_raw.get("ca_name", "Local Root CA")).strip() or "Local Root CA",
+        sha256=str(cert_raw.get("sha256", "")).strip(),
+        crt_filename=str(cert_raw.get("crt_filename", "ca.crt")).strip() or "ca.crt",
+        pem_filename=str(cert_raw.get("pem_filename", "ca.pem")).strip() or "ca.pem",
+        mobileconfig_filename=str(cert_raw.get("mobileconfig_filename", "ca.mobileconfig")).strip() or "ca.mobileconfig",
+        cmd_filename=str(cert_raw.get("cmd_filename", "install-ca.cmd")).strip() or "install-ca.cmd",
+        ps1_filename=str(cert_raw.get("ps1_filename", "install-ca.ps1")).strip() or "install-ca.ps1",
+        qr_filename=str(cert_raw.get("qr_filename", "qr-cert.svg")).strip() or "qr-cert.svg",
+        assets_base_url=str(cert_raw.get("assets_base_url", "/cert")).strip().rstrip("/") or "/cert",
+    )
+    services: list[ServiceLink] = []
+    if isinstance(data.get("services"), list):
+        for item in data["services"]:
+            if not isinstance(item, dict):
+                continue
+            s_name = str(item.get("name", "")).strip()
+            s_url = str(item.get("url", "")).strip()
+            if s_name and s_url:
+                services.append(
+                    ServiceLink(
+                        name=s_name,
+                        url=s_url,
+                        description=str(item.get("description", "")).strip(),
+                    )
+                )
     return SiteConfig(
+        portal_name=str(data.get("portal_name", "Infranet")).strip() or "Infranet",
         org_name=str(data.get("org_name", "DDM P6")).strip() or "DDM P6",
         portal_url=str(data.get("portal_url", "")).strip().rstrip("/"),
         cert_url=str(data.get("cert_url", "")).strip().rstrip("/"),
@@ -253,11 +309,14 @@ def parse_site_config(raw: dict[str, Any]) -> SiteConfig:
         local_wifi_name=str(data.get("local_wifi_name", "")).strip(),
         local_wifi_password=str(data.get("local_wifi_password", "")),
         vpn=vpn,
+        cert=cert_cfg,
+        services=services,
     )
 
 
 def site_config_to_dict(site: SiteConfig) -> dict[str, Any]:
     return {
+        "portal_name": site.portal_name,
         "org_name": site.org_name,
         "portal_url": site.portal_url,
         "cert_url": site.cert_url,
@@ -282,6 +341,23 @@ def site_config_to_dict(site: SiteConfig) -> dict[str, Any]:
             "steps_linux": list(site.vpn.steps_linux),
             "steps_mobile": list(site.vpn.steps_mobile),
         },
+        "cert": {
+            "enabled": bool(site.cert.enabled),
+            "title": site.cert.title,
+            "ca_name": site.cert.ca_name,
+            "sha256": site.cert.sha256,
+            "crt_filename": site.cert.crt_filename,
+            "pem_filename": site.cert.pem_filename,
+            "mobileconfig_filename": site.cert.mobileconfig_filename,
+            "cmd_filename": site.cert.cmd_filename,
+            "ps1_filename": site.cert.ps1_filename,
+            "qr_filename": site.cert.qr_filename,
+            "assets_base_url": site.cert.assets_base_url,
+        },
+        "services": [
+            {"name": s.name, "url": s.url, "description": s.description}
+            for s in site.services
+        ],
     }
 
 
@@ -474,6 +550,13 @@ def load_config(path: Path) -> AppConfig:
             str(team_raw.get("wireguard_profiles_path", str(users_dir_path.parent / "wireguard_profiles.json"))),
         ),
     )
+    cert_assets_raw = _env_str("CERT_ASSETS_DIR", str(team_raw.get("cert_assets_dir", "")))
+    if cert_assets_raw:
+        cert_assets_dir: Path | None = _resolve_path(root_dir, cert_assets_raw)
+    elif Path("/app/cert_assets").is_dir():
+        cert_assets_dir = Path("/app/cert_assets")
+    else:
+        cert_assets_dir = None
 
     return AppConfig(
         root_dir=root_dir,
@@ -548,6 +631,7 @@ def load_config(path: Path) -> AppConfig:
             shared_plan_path=shared_plan_path,
             site_config_path=site_config_path,
             wireguard_profiles_path=wireguard_profiles_path,
+            cert_assets_dir=cert_assets_dir,
         ),
         presence=PresenceConfig(
             lan_enabled=_parse_bool(
