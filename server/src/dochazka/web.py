@@ -43,6 +43,8 @@ from .web_auth import SessionManager, WebAuthStore, parse_cookie_header
 
 _ENROLL_STATUS_RE = re.compile(r"^/api/enroll/([^/]+)/status$")
 _ENROLL_PAGE_RE = re.compile(r"^/enroll/([^/]+)$")
+_ENROLL_PKCE_START_RE = re.compile(r"^/enroll/([^/]+)/pkce-start$")
+_ENROLL_PKCE_COMPLETE_RE = re.compile(r"^/enroll/([^/]+)/pkce-complete$")
 _WEBHOOK_RE = re.compile(r"^/api/webhook/([^/]+)/(checkin|checkout|state)$")
 _USER_SHORTFALL_RE = re.compile(r"^/api/users/([^/]+)/shortfall$")
 _USER_TOPUP_RE = re.compile(r"^/api/users/([^/]+)/topup$")
@@ -59,11 +61,98 @@ class DeviceFlowManager:
         self.registry = registry
         self._lock = threading.Lock()
         self._flows: dict[str, dict[str, Any]] = {}
+        self._pkce_flows: dict[str, dict[str, Any]] = {}
 
     def get_status(self, user_id: str) -> dict[str, Any]:
         with self._lock:
             item = self._flows.get(user_id)
             return dict(item) if item else {"status": "idle"}
+
+    def get_pkce_status(self, user_id: str) -> dict[str, Any]:
+        with self._lock:
+            item = self._pkce_flows.get(user_id)
+            if not item:
+                return {"status": "idle"}
+            return {
+                "status": "pkce_pending",
+                "auth_uri": str(item.get("auth_uri", "")),
+                "redirect_uri": str(item.get("redirect_uri", "http://localhost")),
+            }
+
+    def start_pkce_flow(self, profile: UserProfile, redirect_uri: str = "http://localhost") -> dict[str, Any]:
+        user_cfg = build_user_config(self.base_cfg, profile, self.registry)
+        auth = GraphAuth(user_cfg.auth)
+        app = auth._get_app()  # noqa: SLF001
+        flow = app.initiate_auth_code_flow(scopes=user_cfg.auth.scopes, redirect_uri=redirect_uri)
+        if not isinstance(flow, dict) or "auth_uri" not in flow:
+            raise ValueError("Nepodařilo se zahájit přihlášení přes prohlížeč (PKCE).")
+        with self._lock:
+            self._pkce_flows[profile.user_id] = {
+                "flow": flow,
+                "auth_uri": str(flow["auth_uri"]),
+                "redirect_uri": redirect_uri,
+            }
+            self._flows.pop(profile.user_id, None)
+        return {
+            "status": "pkce_pending",
+            "auth_uri": str(flow["auth_uri"]),
+            "redirect_uri": redirect_uri,
+        }
+
+    def complete_pkce_flow(self, profile: UserProfile, raw_callback: str) -> dict[str, Any]:
+        with self._lock:
+            entry = self._pkce_flows.get(profile.user_id)
+        if not entry:
+            raise ValueError("Žádné rozpracované PKCE přihlášení. Klikněte nejprve na 'Přihlásit přes prohlížeč (PKCE)'.")
+
+        text = (raw_callback or "").strip()
+        if not text:
+            raise ValueError("Vložte celou přesměrovanou adresu z prohlížeče (např. http://localhost/?code=...&state=...).")
+
+        if "://" in text or "?" in text:
+            query_str = urllib.parse.urlparse(text).query
+        else:
+            query_str = text.lstrip("?")
+        parsed_q = urllib.parse.parse_qs(query_str, keep_blank_values=True)
+        auth_response = {k: v[0] for k, v in parsed_q.items() if v}
+        if "code" not in auth_response and "error" not in auth_response:
+            raise ValueError("V vložené adrese chybí parametr 'code'. Zkopírujte celou URL z adresního řádku po přihlášení.")
+
+        user_cfg = build_user_config(self.base_cfg, profile, self.registry)
+        auth = GraphAuth(user_cfg.auth)
+        app = auth._get_app()  # noqa: SLF001
+        result = app.acquire_token_by_auth_code_flow(entry["flow"], auth_response)
+        token = auth._extract_token(result)  # noqa: SLF001
+
+        claims = dict(result.get("id_token_claims") or {})
+        display_name = str(claims.get("name") or "")
+        email = str(claims.get("preferred_username") or "")
+        try:
+            me = GraphClient(token).get_me()
+            display_name = str(me.get("displayName") or display_name)
+            email = str(me.get("userPrincipalName") or me.get("mail") or email)
+        except Exception:  # noqa: BLE001
+            pass
+
+        latest = self.registry.get_user(profile.user_id)
+        if latest is not None:
+            if display_name:
+                latest.display_name = display_name
+            if email:
+                latest.email = email
+            latest.enabled = True
+            self.registry.save_user(latest)
+
+        done_state = {
+            "status": "completed",
+            "display_name": display_name,
+            "email": email,
+            "error": "",
+        }
+        with self._lock:
+            self._pkce_flows.pop(profile.user_id, None)
+            self._flows[profile.user_id] = done_state
+        return dict(done_state)
 
     def start_flow(self, profile: UserProfile) -> dict[str, Any]:
         user_cfg = build_user_config(self.base_cfg, profile, self.registry)
@@ -644,6 +733,20 @@ def create_server(
                 if not self._require_login_html("/admin/plan"):
                     return
                 self._handle_admin_generate_config()
+                return
+
+            m_pkce_start = _ENROLL_PKCE_START_RE.match(path)
+            if m_pkce_start:
+                if not self._require_login_html(path):
+                    return
+                self._handle_pkce_start(m_pkce_start.group(1))
+                return
+
+            m_pkce_done = _ENROLL_PKCE_COMPLETE_RE.match(path)
+            if m_pkce_done:
+                if not self._require_login_html(path):
+                    return
+                self._handle_pkce_complete(m_pkce_done.group(1))
                 return
 
             m_topup = _USER_TOPUP_RE.match(path)
@@ -1716,6 +1819,47 @@ def create_server(
             self.send_header("Location", f"/enroll/{urllib.parse.quote(user_id)}?new=1")
             self.end_headers()
 
+        def _handle_pkce_start(self, raw_user_id: str) -> None:
+            try:
+                user_id = validate_user_id(raw_user_id)
+            except ValueError:
+                self._send_html(HTTPStatus.BAD_REQUEST, "Neplatné ID", "<div class='card'><h1>Neplatné ID uživatele</h1></div>")
+                return
+            profile = registry.get_user(user_id)
+            if profile is None:
+                self._send_html(HTTPStatus.NOT_FOUND, "Nenalezeno", "<div class='card'><h1>Uživatel nenalezen</h1></div>")
+                return
+            try:
+                flows.start_pkce_flow(profile)
+            except Exception as exc:  # noqa: BLE001
+                with flows._lock:  # noqa: SLF001
+                    flows._flows[user_id] = {"status": "error", "error": str(exc)}  # noqa: SLF001
+            self.send_response(HTTPStatus.SEE_OTHER)
+            self.send_header("Location", f"/enroll/{urllib.parse.quote(user_id)}")
+            self.end_headers()
+
+        def _handle_pkce_complete(self, raw_user_id: str) -> None:
+            try:
+                user_id = validate_user_id(raw_user_id)
+            except ValueError:
+                self._send_html(HTTPStatus.BAD_REQUEST, "Neplatné ID", "<div class='card'><h1>Neplatné ID uživatele</h1></div>")
+                return
+            profile = registry.get_user(user_id)
+            if profile is None:
+                self._send_html(HTTPStatus.NOT_FOUND, "Nenalezeno", "<div class='card'><h1>Uživatel nenalezen</h1></div>")
+                return
+            try:
+                raw_body = self._read_body(max_bytes=16 * 1024).decode("utf-8")
+                form = urllib.parse.parse_qs(raw_body, keep_blank_values=True)
+                callback_url = (form.get("callback_url") or [""])[0].strip()
+                flows.complete_pkce_flow(profile, callback_url)
+            except Exception as exc:  # noqa: BLE001
+                with flows._lock:  # noqa: SLF001
+                    flows._flows[user_id] = {"status": "error", "error": str(exc)}  # noqa: SLF001
+            self.send_response(HTTPStatus.SEE_OTHER)
+            self.send_header("Location", f"/enroll/{urllib.parse.quote(user_id)}")
+            self.end_headers()
+
         def _handle_enroll_detail(self, raw_user_id: str, show_token: bool = False) -> None:
             try:
                 user_id = validate_user_id(raw_user_id)
@@ -1730,9 +1874,35 @@ def create_server(
 
             ms_ok = registry.has_effective_token(profile, cfg)
             flow = flows.get_status(user_id)
+            pkce = flows.get_pkce_status(user_id) if hasattr(flows, "get_pkce_status") else {"status": "idle"}
             uid_esc = html.escape(user_id)
+            uid_q_path = urllib.parse.quote(user_id)
             name_esc = html.escape(profile.display_name or profile.user_id)
             sheet_esc = html.escape(profile.worksheet_name)
+
+            pkce_block = ""
+            if profile.auth_mode == "own" and not ms_ok and flow.get("status") != "completed":
+                if pkce.get("status") == "pkce_pending":
+                    auth_uri_esc = html.escape(str(pkce.get("auth_uri", "")))
+                    pkce_block = (
+                        "<div style='margin-top:1rem;padding-top:0.8rem;border-top:1px dashed #8886'>"
+                        "<h3 style='margin:0 0 0.4rem'>Přihlášení přes prohlížeč (PKCE)</h3>"
+                        f"<p>1. <a class='btn' href='{auth_uri_esc}' target='_blank' rel='noopener'>Otevřít Microsoft přihlášení ↗</a></p>"
+                        "<p>2. Po přihlášení se prohlížeč přesměruje na <code>http://localhost/?code=...</code> "
+                        "(nevadí, že stránka nepůjde načíst). Zkopíruj <strong>celou adresu</strong> z adresního řádku a vlož ji sem:</p>"
+                        f"<form method='post' action='/enroll/{uid_q_path}/pkce-complete'>"
+                        "<input name='callback_url' required placeholder='http://localhost/?code=...&amp;state=...'>"
+                        "<p style='margin-top:0.6rem'><button class='btn' type='submit'>Dokončit připojení</button></p>"
+                        "</form></div>"
+                    )
+                else:
+                    pkce_block = (
+                        "<div style='margin-top:1rem;padding-top:0.8rem;border-top:1px dashed #8886'>"
+                        "<p><small class='muted'>Blokuje správce Microsoft 365 přihlášení přes Device Code?</small></p>"
+                        f"<form method='post' action='/enroll/{uid_q_path}/pkce-start' style='margin:0'>"
+                        "<button class='btn secondary' type='submit'>Přihlásit přes prohlížeč (PKCE)</button>"
+                        "</form></div>"
+                    )
 
             if profile.auth_mode == "shared":
                 lbl_esc = html.escape(cfg.team.shared_auth_label)
@@ -1744,6 +1914,13 @@ def create_server(
                     f"<p>Zápis do výkazu je svěřen <strong>{lbl_esc}</strong> (zapisuje pouze do vašeho listu <strong>{sheet_esc}</strong>, nikoliv do osobního kalendáře správce).</p>"
                     "</div>"
                 )
+            elif pkce.get("status") == "pkce_pending":
+                auth_block = (
+                    "<div id='ms-status' class='card' style='border-color:#0d6efd'>"
+                    "<h2>Krok 2: Připojte svůj účet Microsoft 365 (PKCE)</h2>"
+                    f"{pkce_block}"
+                    "</div>"
+                )
             elif flow.get("status") == "pending":
                 code_esc = html.escape(str(flow.get("user_code", "")))
                 uri_esc = html.escape(str(flow.get("verification_uri", "https://microsoft.com/devicelogin")))
@@ -1753,6 +1930,7 @@ def create_server(
                     f"<p>1. Otevřete <a href='{uri_esc}' target='_blank' rel='noopener'>{uri_esc}</a></p>"
                     f"<p>2. Zadejte kód: <span class='code-box'>{code_esc}</span></p>"
                     "<p><small class='muted'>Stránka se automaticky obnoví, jakmile přihlášení dokončíte.</small></p>"
+                    f"{pkce_block}"
                     "</div>"
                     f"<script>setInterval(async()=>{{try{{const r=await fetch('/api/enroll/{uid_esc}/status');const d=await r.json();if(d.flow_status==='completed'||d.flow_status==='error'||d.ms_connected)location.reload();}}catch(e){{}}}},3000);</script>"
                 )
@@ -1771,6 +1949,7 @@ def create_server(
                     "<h2>Chyba při přihlášení Microsoft 365</h2>"
                     f"<p>{err_esc}</p>"
                     f"<p><a class='btn secondary' href='/enroll'>Zkusit znovu</a></p>"
+                    f"{pkce_block}"
                     "</div>"
                 )
             else:
@@ -1778,7 +1957,8 @@ def create_server(
                     "<div class='card' style='border-color:#d39e00'>"
                     "<h2>Microsoft 365 čeká na připojení</h2>"
                     "<p>Přihlaste se přes CLI (<code>dochazka.py login --user "
-                    f"{uid_esc} --device-code</code>) nebo znovu odešlete formulář.</p>"
+                    f"{uid_esc}</code>) nebo tlačítkem níže.</p>"
+                    f"{pkce_block}"
                     "</div>"
                 )
 

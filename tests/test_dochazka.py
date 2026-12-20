@@ -2494,3 +2494,86 @@ def test_admin_generate_enroll_config_and_start_login(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_web_pkce_auth_code_flow_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base_cfg = load_config(ROOT / "server" / "config.example.json")
+    cfg = replace(
+        base_cfg,
+        auth=replace(
+            base_cfg.auth,
+            client_id="11111111-1111-1111-1111-111111111111",
+            tenant_id="22222222-2222-2222-2222-222222222222",
+        ),
+        team=replace(base_cfg.team, users_dir=tmp_path / "users"),
+    )
+    registry = UserRegistry(cfg.team.users_dir)
+    registry.save_user(UserProfile(user_id="pkce_user", worksheet_name="PkceU", source="home_assistant", auth_mode="own"))
+
+    class _FakeApp:
+        def initiate_auth_code_flow(self, scopes: list[str], redirect_uri: str) -> dict[str, Any]:
+            assert redirect_uri == "http://localhost"
+            return {"state": "xyz", "auth_uri": "https://login.microsoftonline.com/tenant/oauth2/v2.0/authorize?state=xyz"}
+
+        def acquire_token_by_auth_code_flow(self, flow: dict[str, Any], auth_response: dict[str, str]) -> dict[str, Any]:
+            assert flow["state"] == "xyz"
+            assert auth_response["code"] == "abc123"
+            return {
+                "access_token": "fake-access-token",
+                "id_token_claims": {"name": "PKCE User", "preferred_username": "pkce@example.invalid"},
+            }
+
+    class _FakeGraphAuth:
+        def __init__(self, auth_cfg: Any) -> None:
+            self.auth_cfg = auth_cfg
+
+        def _get_app(self) -> _FakeApp:
+            return _FakeApp()
+
+        def _extract_token(self, result: dict[str, Any]) -> str:
+            self.auth_cfg.token_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            self.auth_cfg.token_cache_path.write_text('{"AccessToken":{}}', encoding="utf-8")
+            return str(result["access_token"])
+
+    class _FakeGraphClient:
+        def __init__(self, _token: str) -> None:
+            pass
+
+        def get_me(self) -> dict[str, str]:
+            return {"displayName": "PKCE User", "userPrincipalName": "pkce@example.invalid"}
+
+    import dochazka.web as web_mod
+
+    monkeypatch.setattr(web_mod, "GraphAuth", _FakeGraphAuth)
+    monkeypatch.setattr(web_mod, "GraphClient", _FakeGraphClient)
+
+    server = create_server(cfg, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    try:
+        # Start PKCE flow
+        with pytest.raises(urllib.error.HTTPError) as e_start:
+            opener.open(urllib.request.Request(f"http://127.0.0.1:{port}/enroll/pkce_user/pkce-start", data=b"", method="POST"))
+        assert e_start.value.code == 303
+
+        # Detail page displays auth_uri + callback_url form
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/enroll/pkce_user") as r_det:
+            html_body = r_det.read().decode("utf-8")
+            assert "login.microsoftonline.com/tenant/oauth2/v2.0/authorize" in html_body
+            assert "name='callback_url'" in html_body
+
+        # Complete PKCE flow by pasting redirected localhost URL
+        cb_data = urllib.parse.urlencode({"callback_url": "http://localhost/?code=abc123&state=xyz"}).encode("utf-8")
+        with pytest.raises(urllib.error.HTTPError) as e_done:
+            opener.open(urllib.request.Request(f"http://127.0.0.1:{port}/enroll/pkce_user/pkce-complete", data=cb_data, method="POST"))
+        assert e_done.value.code == 303
+
+        assert registry.has_token_cache("pkce_user") is True
+        updated = registry.get_user("pkce_user")
+        assert updated is not None and updated.email == "pkce@example.invalid"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
