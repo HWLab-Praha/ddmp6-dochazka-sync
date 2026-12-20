@@ -11,7 +11,9 @@ from .config import (
     AppConfig,
     SiteConfig,
     load_config,
+    normalize_bonus_items,
     parse_site_config,
+    resolve_bonus_hours,
     site_config_to_dict,
 )
 from .ideal_week import parse_ideal_week_xlsx_bytes
@@ -130,7 +132,16 @@ def _enroll_single_user(
     else:
         nfc_tags = list(existing.nfc_tags) if existing else []
 
-    bonus_hours = float(raw.get("bonus_hours", existing.bonus_hours if existing else base_cfg.hours.bonus_hours))
+    if "bonus_items" in raw:
+        bonus_items = normalize_bonus_items(raw.get("bonus_items"))
+    elif "bonus_hours" in raw:
+        bonus_items = []
+    elif existing is not None:
+        bonus_items = list(existing.bonus_items)
+    else:
+        bonus_items = list(base_cfg.hours.bonus_items)
+    raw_bonus_hours = raw.get("bonus_hours", existing.bonus_hours if existing else base_cfg.hours.bonus_hours)
+    bonus_hours = resolve_bonus_hours(raw_bonus_hours, bonus_items)
     max_hours = int(raw.get("max_hours_per_day", existing.max_hours_per_day if existing else base_cfg.hours.max_hours_per_day))
 
     ideal_week_obj: dict[str, Any] | None = None
@@ -165,6 +176,7 @@ def _enroll_single_user(
         worksheet_name=worksheet_name,
         wifi_ssids=ssids,
         bonus_hours=max(0.0, bonus_hours),
+        bonus_items=bonus_items,
         max_hours_per_day=max(1, max_hours),
         skip_weekends_and_holidays=bool(
             raw.get(

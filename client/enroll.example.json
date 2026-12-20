@@ -13,5 +13,16 @@
   "wifi_ssids": ["work-wifi"],
   "auth_mode": "shared",
   "bonus_hours": 3,
+  "bonus_items": [
+    {
+      "label": "Práce z domova",
+      "hours": 2
+    },
+    {
+      "label": "Dojíždění",
+      "hours": 1
+    }
+  ],
+  "bonus_on_non_working_days": true,
   "max_hours_per_day": 12
 }

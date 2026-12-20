@@ -32,6 +32,16 @@
   },
   "hours": {
     "bonus_hours": 3,
+    "bonus_items": [
+      {
+        "label": "Práce z domova",
+        "hours": 2
+      },
+      {
+        "label": "Dojíždění",
+        "hours": 1
+      }
+    ],
     "max_hours_per_day": 12,
     "min_wifi_minutes": 15,
     "rounding_mode": "round",

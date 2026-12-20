@@ -67,6 +67,55 @@ class HoursConfig:
     round_start_minutes: int
     skip_weekends_and_holidays: bool = True
     bonus_on_non_working_days: bool = True
+    bonus_items: list[dict[str, Any]] = field(default_factory=list)
+
+
+def normalize_bonus_items(raw: Any) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("bonus_items musí být seznam objektů s poli 'label' a 'hours'.")
+    result: list[dict[str, Any]] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise ValueError("Každá položka bonus_items musí být JSON objekt.")
+        raw_hours = entry.get("hours")
+        try:
+            hours_val = float(raw_hours)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Neplatný počet hodin v bonus_items: {raw_hours!r}") from exc
+        if hours_val < 0 or hours_val > 12:
+            raise ValueError(f"Hodiny v bonus_items musí být v rozsahu 0 až 12 h (zadáno {hours_val:g}).")
+        hours_rounded = round(hours_val, 2)
+        if hours_rounded == 0:
+            continue
+        raw_label = entry.get("label") if entry.get("label") is not None else entry.get("name")
+        label = str(raw_label or "").strip()[:60] or "Přípočet"
+        result.append({"label": label, "hours": hours_rounded})
+    return result
+
+
+def resolve_bonus_hours(bonus_hours: float | None, bonus_items: list[dict[str, Any]]) -> float:
+    if bonus_items:
+        total = round(sum(float(item["hours"]) for item in bonus_items), 2)
+        if total > 24:
+            raise ValueError(f"Součet položek bonus_items nesmí překročit 24 h (zadáno {total:g}).")
+        return max(0.0, total)
+    if bonus_hours is None:
+        return 0.0
+    val = float(bonus_hours)
+    if val < 0:
+        raise ValueError("bonus_hours musí být >= 0.")
+    return round(val, 2)
+
+
+def format_bonus_detail(bonus_hours: float, bonus_items: list[dict[str, Any]] | None = None) -> str:
+    if bonus_hours <= 0:
+        return "0 h"
+    if bonus_items:
+        parts = " + ".join(f"{it['label']} {float(it['hours']):g} h" for it in bonus_items)
+        return f"+{bonus_hours:g} h ({parts})"
+    return f"+{bonus_hours:g} h"
 
 
 @dataclass
@@ -442,9 +491,13 @@ def load_config(path: Path) -> AppConfig:
     if gap_split < 1:
         raise ValueError("wifi.gap_split_minutes musí být >= 1.")
 
-    bonus_hours = float(hours_raw.get("bonus_hours", 3))
-    if bonus_hours < 0:
-        raise ValueError("hours.bonus_hours musí být >= 0.")
+    bonus_items = normalize_bonus_items(hours_raw.get("bonus_items"))
+    if bonus_items:
+        bonus_hours = resolve_bonus_hours(hours_raw.get("bonus_hours"), bonus_items)
+    else:
+        bonus_hours = float(hours_raw.get("bonus_hours", 3))
+        if bonus_hours < 0:
+            raise ValueError("hours.bonus_hours musí být >= 0.")
 
     max_hours = int(hours_raw.get("max_hours_per_day", 12))
     if max_hours < 1:
@@ -595,6 +648,7 @@ def load_config(path: Path) -> AppConfig:
             round_start_minutes=round_start_minutes,
             skip_weekends_and_holidays=_parse_bool(hours_raw.get("skip_weekends_and_holidays", True), default=True),
             bonus_on_non_working_days=_parse_bool(hours_raw.get("bonus_on_non_working_days", True), default=True),
+            bonus_items=bonus_items,
         ),
         excel=ExcelConfig(
             sharepoint_url=str(excel_raw.get("sharepoint_url", "")).strip(),

@@ -18,7 +18,16 @@ from zoneinfo import ZoneInfo
 
 from .accounts import build_accounts_matrix
 from .bundle import enroll_users_from_payload, save_site_config_file
-from .config import VALID_SOURCES, AppConfig, SiteConfig, load_site_config, site_config_to_dict
+from .config import (
+    VALID_SOURCES,
+    AppConfig,
+    SiteConfig,
+    format_bonus_detail,
+    load_site_config,
+    normalize_bonus_items,
+    resolve_bonus_hours,
+    site_config_to_dict,
+)
 from .graph_client import GraphApiError, GraphAuth, GraphClient
 from .home_assistant import HomeAssistantClient
 from .ideal_week import (
@@ -47,13 +56,157 @@ _ENROLL_STATUS_RE = re.compile(r"^/api/enroll/([^/]+)/status$")
 _ENROLL_PAGE_RE = re.compile(r"^/enroll/([^/]+)$")
 _ENROLL_PKCE_START_RE = re.compile(r"^/enroll/([^/]+)/pkce-start$")
 _ENROLL_PKCE_COMPLETE_RE = re.compile(r"^/enroll/([^/]+)/pkce-complete$")
+_ENROLL_SETTINGS_RE = re.compile(r"^/enroll/([^/]+)/settings$")
 _WEBHOOK_RE = re.compile(r"^/api/webhook/([^/]+)/(checkin|checkout|state)$")
 _USER_SHORTFALL_RE = re.compile(r"^/api/users/([^/]+)/shortfall$")
 _USER_TOPUP_RE = re.compile(r"^/api/users/([^/]+)/topup$")
 _USER_LOG_HOURS_RE = re.compile(r"^/api/users/([^/]+)/log-hours$")
+_USER_SETTINGS_RE = re.compile(r"^/api/users/([^/]+)/settings$")
 _CERT_ASSET_RE = re.compile(r"^/cert/([^/]+)$")
 _USER_BACKFILL_CAL_RE = re.compile(r"^/api/users/([^/]+)/backfill-calendar$")
 _USER_DEDUPE_CAL_RE = re.compile(r"^/api/users/([^/]+)/dedupe-calendar$")
+
+BONUS_CAT_WFH = "Práce z domova"
+BONUS_CAT_COMMUTE = "Dojíždění"
+BONUS_CAT_OOO = "Práce mimo pracoviště"
+
+
+def _split_bonus_for_form(bonus_hours: float, bonus_items: list[dict[str, Any]] | None) -> dict[str, Any]:
+    wfh = 0.0
+    commute = 0.0
+    ooo = 0.0
+    custom_label = ""
+    custom_hours = 0.0
+    items = list(bonus_items or [])
+    if not items:
+        if bonus_hours > 0:
+            wfh = float(bonus_hours)
+        return {
+            "wfh": round(wfh, 2),
+            "commute": 0.0,
+            "ooo": 0.0,
+            "custom_label": "",
+            "custom_hours": 0.0,
+        }
+    for it in items:
+        lbl = str(it.get("label", "")).strip()
+        low = lbl.lower()
+        hrs = float(it.get("hours", 0.0))
+        if low in ("práce z domova", "prace z domova", "wfh", "home office", "home_office", "homeoffice"):
+            wfh = round(wfh + hrs, 2)
+        elif low in ("dojíždění", "dojizdeni", "commute", "cesta", "doprava"):
+            commute = round(commute + hrs, 2)
+        elif low in ("práce mimo pracoviště", "prace mimo pracoviste", "out of office", "ooo", "příprava", "priprava"):
+            ooo = round(ooo + hrs, 2)
+        else:
+            if not custom_label:
+                custom_label = lbl
+            custom_hours = round(custom_hours + hrs, 2)
+    return {
+        "wfh": wfh,
+        "commute": commute,
+        "ooo": ooo,
+        "custom_label": custom_label,
+        "custom_hours": custom_hours,
+    }
+
+
+def _parse_bonus_from_form(
+    field_fn: Any,
+    text_fields: dict[str, str],
+    default_hours: float,
+    default_items: list[dict[str, Any]] | None = None,
+) -> tuple[float, list[dict[str, Any]]]:
+    breakdown_keys = ("bonus_wfh", "bonus_commute", "bonus_ooo", "bonus_custom_hours")
+    if any(k in text_fields for k in breakdown_keys):
+        def _num(key: str) -> float:
+            raw = field_fn(key, "").replace(",", ".")
+            if not raw:
+                return 0.0
+            val = float(raw)
+            if val < 0 or val > 12:
+                raise ValueError(f"Hodnota pole '{key}' musí být v rozsahu 0 až 12 h.")
+            return round(val, 2)
+
+        raw_items: list[dict[str, Any]] = []
+        wfh = _num("bonus_wfh")
+        commute = _num("bonus_commute")
+        ooo = _num("bonus_ooo")
+        custom_h = _num("bonus_custom_hours")
+        custom_lbl = field_fn("bonus_custom_label", "").strip() or "Ostatní přípočet"
+        if wfh > 0:
+            raw_items.append({"label": BONUS_CAT_WFH, "hours": wfh})
+        if commute > 0:
+            raw_items.append({"label": BONUS_CAT_COMMUTE, "hours": commute})
+        if ooo > 0:
+            raw_items.append({"label": BONUS_CAT_OOO, "hours": ooo})
+        if custom_h > 0:
+            raw_items.append({"label": custom_lbl, "hours": custom_h})
+        items = normalize_bonus_items(raw_items)
+        total = resolve_bonus_hours(0.0, items)
+        if total > 12:
+            raise ValueError(f"Celkový denní přípočet (bonus) nesmí překročit 12 h (zadáno {total:g} h).")
+        return total, items
+
+    raw_total = field_fn("bonus_hours", str(default_hours)).replace(",", ".")
+    val = float(raw_total)
+    if val < 0 or val > 12:
+        raise ValueError("Přípočet (bonus_hours) musí být v rozsahu 0 až 12 h.")
+    return round(val, 2), ([] if "bonus_hours" in text_fields else list(default_items or []))
+
+
+def _render_bonus_fields_html(
+    prefix: str,
+    bonus_hours: float,
+    bonus_items: list[dict[str, Any]] | None,
+    bonus_on_non_working_days: bool,
+    max_hours_per_day: int,
+    skip_weekends_and_holidays: bool | None = None,
+) -> str:
+    split = _split_bonus_for_form(bonus_hours, bonus_items)
+    total_val = resolve_bonus_hours(bonus_hours, list(bonus_items or []))
+    total_txt = f"+{total_val:g} h" if total_val > 0 else "0 h (vypnuto)"
+    nw_chk = " checked" if bonus_on_non_working_days else ""
+    sw_html = ""
+    if skip_weekends_and_holidays is not None:
+        sw_chk = " checked" if skip_weekends_and_holidays else ""
+        sw_html = (
+            f"<label><input id='{prefix}_skip_wh' name='skip_weekends_and_holidays' type='checkbox' value='1'{sw_chk}> "
+            "Víkendy a svátky přesouvat do následujících pracovních dnů</label>"
+        )
+    custom_lbl_esc = html.escape(str(split["custom_label"]))
+    return (
+        f"<div id='{prefix}_bonus_box' class='bonus-box'>"
+        "<input type='hidden' name='bonus_flags_present' value='1'>"
+        "<div class='grid'>"
+        f"<div><label for='{prefix}_wfh'>{html.escape(BONUS_CAT_WFH)} / WFH (h)</label>"
+        f"<input id='{prefix}_wfh' name='bonus_wfh' type='number' step='0.25' min='0' max='12' value='{split['wfh']:g}'></div>"
+        f"<div><label for='{prefix}_commute'>{html.escape(BONUS_CAT_COMMUTE)} / commute (h)</label>"
+        f"<input id='{prefix}_commute' name='bonus_commute' type='number' step='0.25' min='0' max='12' value='{split['commute']:g}'></div>"
+        f"<div><label for='{prefix}_ooo'>{html.escape(BONUS_CAT_OOO)} / příprava (h)</label>"
+        f"<input id='{prefix}_ooo' name='bonus_ooo' type='number' step='0.25' min='0' max='12' value='{split['ooo']:g}'></div>"
+        f"<div><label for='{prefix}_custom_h'>Vlastní položka (h)</label>"
+        f"<input id='{prefix}_custom_h' name='bonus_custom_hours' type='number' step='0.25' min='0' max='12' value='{split['custom_hours']:g}'></div>"
+        "</div>"
+        f"<label for='{prefix}_custom_lbl'>Název vlastní položky (nepovinné)</label>"
+        f"<input id='{prefix}_custom_lbl' name='bonus_custom_label' maxlength='60' value='{custom_lbl_esc}' placeholder='např. Příprava na akce / pohotovost'>"
+        f"<p style='margin:0.5rem 0'><small class='muted'>Celkový denní přípočet (bonus): "
+        f"<strong id='{prefix}_total'>{html.escape(total_txt)}</strong> (0 = vypnuto)</small></p>"
+        "<div class='checks'>"
+        f"<label><input id='{prefix}_nw' name='bonus_on_non_working_days' type='checkbox' value='1'{nw_chk}> "
+        "Přičítat přípočet (bonus) i o víkendech a svátcích</label>"
+        f"{sw_html}"
+        "</div>"
+        f"<label for='{prefix}_max_h'>Maximum hodin do Excelu za jeden den</label>"
+        f"<input id='{prefix}_max_h' name='max_hours_per_day' type='number' min='1' max='24' value='{int(max_hours_per_day)}'>"
+        "</div>"
+        "<script>(function(){"
+        f"const ids=['{prefix}_wfh','{prefix}_commute','{prefix}_ooo','{prefix}_custom_h'];"
+        f"const out=document.getElementById('{prefix}_total');"
+        "function upd(){let s=0;for(const id of ids){const el=document.getElementById(id);const v=el?parseFloat((el.value||'0').replace(',','.')):0;if(v>0)s+=v;}s=Math.round(s*100)/100;if(out)out.textContent=s>0?('+'+s+' h'):'0 h (vypnuto)';}"
+        "for(const id of ids){const el=document.getElementById(id);if(el)el.addEventListener('input',upd);}"
+        "upd();})();</script>"
+    )
 
 
 class DeviceFlowManager:
@@ -727,6 +880,11 @@ def create_server(
                 self._handle_user_shortfall_api(m_short.group(1), month_param)
                 return
 
+            m_uset = _USER_SETTINGS_RE.match(path)
+            if m_uset:
+                self._handle_user_settings_get_api(m_uset.group(1))
+                return
+
             if path == "/api/me/vpn.conf":
                 self._handle_my_vpn_conf()
                 return
@@ -766,7 +924,8 @@ def create_server(
             m_page = _ENROLL_PAGE_RE.match(path)
             if m_page:
                 show_token = query.get("new", [""])[0] == "1"
-                self._handle_enroll_detail(m_page.group(1), show_token=show_token)
+                saved_flag = query.get("saved", [""])[0]
+                self._handle_enroll_detail(m_page.group(1), show_token=show_token, saved_flag=saved_flag)
                 return
 
             self._send_html(HTTPStatus.NOT_FOUND, "Nenalezeno", "<div class='card'><h1>404 – Nenalezeno</h1></div>")
@@ -871,6 +1030,18 @@ def create_server(
                 if not self._require_login_html(path):
                     return
                 self._handle_pkce_complete(m_pkce_done.group(1))
+                return
+
+            m_settings = _ENROLL_SETTINGS_RE.match(path)
+            if m_settings:
+                if not self._require_login_html(path):
+                    return
+                self._handle_enroll_settings_submit(m_settings.group(1))
+                return
+
+            m_uset = _USER_SETTINGS_RE.match(path)
+            if m_uset:
+                self._handle_user_settings_post_api(m_uset.group(1))
                 return
 
             m_topup = _USER_TOPUP_RE.match(path)
@@ -1477,7 +1648,12 @@ def create_server(
                 f"<label for='gen_source'>Detekce přítomnosti</label><select id='gen_source' name='source'>{gen_src_opts}</select>"
                 f"<label for='gen_ha_sel'>Home Assistant entita (volitelné)</label><select id='gen_ha_sel' name='ha_entity_select'>{''.join(gen_ha_opts)}</select>"
                 "<input id='gen_ha' name='ha_entity_id' placeholder='nebo ruční ID entity (např. sensor.telefon_wifi_connection)'>"
+                "<div class='grid'>"
+                f"<div><label for='gen_bonus'>Denní přípočet / bonus (h, 0 = vypnuto)</label><input id='gen_bonus' name='bonus_hours' type='number' step='0.25' min='0' max='12' value='{cfg.hours.bonus_hours:g}'></div>"
+                f"<div><label for='gen_max_h'>Max hodin/den do Excelu</label><input id='gen_max_h' name='max_hours_per_day' type='number' min='1' max='24' value='{cfg.hours.max_hours_per_day}'></div>"
+                "</div>"
                 "<div class='checks'>"
+                f"<label><input type='checkbox' name='bonus_on_non_working_days' value='1'{' checked' if cfg.hours.bonus_on_non_working_days else ''}> Přičítat bonus i o víkendech a svátcích</label>"
                 "<label><input type='checkbox' name='include_site' value='1' checked> Přiložit URL portálu, certifikát a VPN nastavení</label>"
                 f"{gen_wifi_pw_chk}"
                 f"{gen_vpn_chk}"
@@ -1557,6 +1733,18 @@ def create_server(
                     user_id=user_id,
                 )
 
+            try:
+                raw_gen_bonus = gfield("bonus_hours", str(cfg.hours.bonus_hours)).replace(",", ".")
+                gen_bonus = float(raw_gen_bonus)
+                if gen_bonus < 0 or gen_bonus > 12:
+                    raise ValueError("bonus_hours")
+                gen_max_h = int(gfield("max_hours_per_day", str(cfg.hours.max_hours_per_day)))
+                if gen_max_h < 1 or gen_max_h > 24:
+                    raise ValueError("max_hours_per_day")
+            except ValueError:
+                self._handle_admin_plan_form(error_msg="Neplatná hodnota pro bonus (0–12 h) nebo denní maximum (1–24 h).", status=HTTPStatus.BAD_REQUEST)
+                return
+            gen_bonus_nw = bool(form.get("bonus_on_non_working_days"))
             user_data: dict[str, Any] = {
                 "user_id": user_id,
                 "display_name": gfield("display_name"),
@@ -1567,8 +1755,10 @@ def create_server(
                 "ha_active_states": list(cfg.presence.ha_active_states),
                 "wifi_ssids": list(cfg.wifi.ssids),
                 "auth_mode": auth_mode,
-                "bonus_hours": cfg.hours.bonus_hours,
-                "max_hours_per_day": cfg.hours.max_hours_per_day,
+                "bonus_hours": round(gen_bonus, 2),
+                "bonus_items": list(cfg.hours.bonus_items) if gen_bonus == cfg.hours.bonus_hours else [],
+                "bonus_on_non_working_days": gen_bonus_nw,
+                "max_hours_per_day": gen_max_h,
             }
             package = _build_user_enroll_package(
                 cfg,
@@ -1653,6 +1843,8 @@ def create_server(
                     "wifi_ssids": list(matched_user.wifi_ssids),
                     "auth_mode": matched_user.auth_mode,
                     "bonus_hours": matched_user.bonus_hours,
+                    "bonus_items": list(matched_user.bonus_items),
+                    "bonus_on_non_working_days": matched_user.bonus_on_non_working_days,
                     "max_hours_per_day": matched_user.max_hours_per_day,
                 }
             else:
@@ -1670,6 +1862,8 @@ def create_server(
                     "wifi_ssids": list(cfg.wifi.ssids),
                     "auth_mode": "shared" if cfg.team.shared_auth_user_id else "own",
                     "bonus_hours": cfg.hours.bonus_hours,
+                    "bonus_items": list(cfg.hours.bonus_items),
+                    "bonus_on_non_working_days": cfg.hours.bonus_on_non_working_days,
                     "max_hours_per_day": cfg.hours.max_hours_per_day,
                 }
 
@@ -1934,6 +2128,18 @@ def create_server(
                     if self._is_login_active()
                     else "<div><label for='ql-secret'>Zvací kód týmu / token</label><input id='ql-secret' type='password' autocomplete='off' placeholder='TEAM_ENROLL_CODE nebo token'></div>"
                 )
+                ql_user_meta_js = json.dumps(
+                    {
+                        u.user_id: {
+                            "bonus": u.bonus_hours,
+                            "max": u.max_hours_per_day,
+                            "detail": format_bonus_detail(u.bonus_hours, u.bonus_items),
+                        }
+                        for u in enabled_users
+                    },
+                    ensure_ascii=False,
+                )
+                first_bonus_lbl = format_bonus_detail(first_u.bonus_hours, first_u.bonus_items)
                 quick_log_card = (
                     "<div id='quick-log' class='card'>"
                     "<h2>⚡ Rychlý zápis hodin (Outlook + Excel)</h2>"
@@ -1944,9 +2150,10 @@ def create_server(
                     f"<div><label for='ql-end'>Do</label><input id='ql-end' type='time' value='{def_end}'></div>"
                     "<div><label for='ql-hours'>Nebo hodiny</label><input id='ql-hours' type='number' step='0.5' min='0.5' max='24' placeholder='např. 6'></div>"
                     "<div><label for='ql-mode'>Režim výkazu</label><select id='ql-mode'>"
-                    f"<option value='auto'>Auto (+{cfg.hours.bonus_hours:g} h, max {cfg.hours.max_hours_per_day} h, přenos)</option>"
+                    f"<option id='ql-auto-opt' value='auto'>Auto ({html.escape(first_bonus_lbl)}, max {first_u.max_hours_per_day} h, přenos)</option>"
                     "<option value='exact'>Přesné hodiny (bez +bonus)</option>"
                     "</select></div>"
+                    f"<div><label for='ql-bonus'>Přípočet / bonus (h)</label><input id='ql-bonus' type='number' step='0.25' min='0' max='12' value='{first_u.bonus_hours:g}'></div>"
                     "</div>"
                     "<div class='grid'>"
                     "<div><label for='ql-note'>Poznámka (nepovinné)</label><input id='ql-note' placeholder='např. kroužek, příprava'></div>"
@@ -1964,13 +2171,24 @@ def create_server(
                     "</div>"
                     "<script>"
                     "(function(){"
+                    f"const USER_HOURS={ql_user_meta_js};"
+                    "const uSel=document.getElementById('ql-user');"
+                    "const bEl=document.getElementById('ql-bonus');"
+                    "const mEl=document.getElementById('ql-mode');"
+                    "const aOpt=document.getElementById('ql-auto-opt');"
+                    "function syncUserMeta(){const info=USER_HOURS[uSel.value];if(!info)return;if(bEl)bEl.value=info.bonus;if(aOpt)aOpt.textContent='Auto ('+info.detail+', max '+info.max+' h, přenos)';}"
+                    "function syncMode(){if(bEl&&mEl)bEl.disabled=(mEl.value==='exact');}"
+                    "if(uSel)uSel.addEventListener('change',syncUserMeta);"
+                    "if(mEl)mEl.addEventListener('change',syncMode);"
+                    "syncMode();"
                     "const sec=document.getElementById('ql-secret');"
                     "try{const s=sessionStorage.getItem('ds_secret');if(s&&sec)sec.value=s;}catch(e){}"
                     "if(sec)sec.addEventListener('change',()=>{try{sessionStorage.setItem('ds_secret',sec.value);}catch(e){}});"
                     "async function sendLog(dry){const out=document.getElementById('ql-out');out.style.display='block';out.textContent='Ukládám...';"
                     "const uid=document.getElementById('ql-user').value;"
                     "const hrsRaw=document.getElementById('ql-hours').value.trim();"
-                    "const body={date:document.getElementById('ql-date').value,start_time:document.getElementById('ql-start').value,end_time:hrsRaw?'':document.getElementById('ql-end').value,hours:hrsRaw?parseFloat(hrsRaw):null,excel_mode:document.getElementById('ql-mode').value,note:document.getElementById('ql-note').value,write_calendar:document.getElementById('ql-cal').checked,write_excel:document.getElementById('ql-xls').checked,dry_run:dry};"
+                    "const bRaw=(bEl&&!bEl.disabled)?bEl.value.trim():'';"
+                    "const body={date:document.getElementById('ql-date').value,start_time:document.getElementById('ql-start').value,end_time:hrsRaw?'':document.getElementById('ql-end').value,hours:hrsRaw?parseFloat(hrsRaw):null,excel_mode:document.getElementById('ql-mode').value,bonus_hours:bRaw!==''?parseFloat(bRaw.replace(',','.')):null,note:document.getElementById('ql-note').value,write_calendar:document.getElementById('ql-cal').checked,write_excel:document.getElementById('ql-xls').checked,dry_run:dry};"
                     "const h={'Content-Type':'application/json'};const tok=sec?sec.value.trim():'';if(tok)h['Authorization']='Bearer '+tok;"
                     "try{const r=await fetch('/api/users/'+encodeURIComponent(uid)+'/log-hours',{method:'POST',headers:h,body:JSON.stringify(body)});"
                     "const d=await r.json();out.textContent='HTTP '+r.status+'\\n'+JSON.stringify(d,null,2);"
@@ -2178,11 +2396,15 @@ def create_server(
                 f"{ha_adv_block}"
                 "<label for='wifi_ssids'>Názvy pracovní Wi-Fi (oddělené čárkou)</label>"
                 f"<input id='wifi_ssids' name='wifi_ssids' value='{ssids_default}'>"
-                "<label for='bonus_hours'>Přípočet práce z domova na pracovní den (hodiny)</label>"
-                f"<input id='bonus_hours' name='bonus_hours' type='number' step='0.5' min='0' max='12' value='{cfg.hours.bonus_hours:g}'>"
-                "<label for='max_hours_per_day'>Maximum hodin do Excelu za jeden den</label>"
-                f"<input id='max_hours_per_day' name='max_hours_per_day' type='number' min='1' max='24' value='{cfg.hours.max_hours_per_day}'>"
-                "<label for='ideal_week_sheet'>Název listu v nahraném .xlsx (výchozí: shodný s listem Excel)</label>"
+                + _render_bonus_fields_html(
+                    "enr",
+                    cfg.hours.bonus_hours,
+                    cfg.hours.bonus_items,
+                    cfg.hours.bonus_on_non_working_days,
+                    cfg.hours.max_hours_per_day,
+                    skip_weekends_and_holidays=cfg.hours.skip_weekends_and_holidays,
+                )
+                + "<label for='ideal_week_sheet'>Název listu v nahraném .xlsx (výchozí: shodný s listem Excel)</label>"
                 "<input id='ideal_week_sheet' name='ideal_week_sheet' placeholder='ponechte prázdné pro stejný název'>"
                 "<label for='ideal_week'>…nebo vložit plán jako JSON</label>"
                 "<textarea id='ideal_week' name='ideal_week' rows='4' placeholder='{ ... }'></textarea>"
@@ -2210,6 +2432,8 @@ def create_server(
                 "wifi_ssids": list(cfg.wifi.ssids),
                 "auth_mode": "shared" if cfg.team.shared_auth_user_id else "own",
                 "bonus_hours": cfg.hours.bonus_hours,
+                "bonus_items": list(cfg.hours.bonus_items),
+                "bonus_on_non_working_days": cfg.hours.bonus_on_non_working_days,
                 "max_hours_per_day": cfg.hours.max_hours_per_day,
             }
             payload = (json.dumps(template, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
@@ -2395,12 +2619,27 @@ def create_server(
                 self._handle_enroll_form(str(exc), status=HTTPStatus.BAD_REQUEST)
                 return
 
+            existing = registry.get_user(user_id)
             try:
-                bonus_hours = float(field("bonus_hours", str(cfg.hours.bonus_hours)))
+                bonus_hours, bonus_items = _parse_bonus_from_form(
+                    field,
+                    text_fields,
+                    existing.bonus_hours if existing else cfg.hours.bonus_hours,
+                    existing.bonus_items if existing else cfg.hours.bonus_items,
+                )
                 max_hours = int(field("max_hours_per_day", str(cfg.hours.max_hours_per_day)))
-            except ValueError:
-                self._handle_enroll_form("Neplatné číselné hodnoty pro hodiny.", status=HTTPStatus.BAD_REQUEST)
+                if max_hours < 1 or max_hours > 24:
+                    raise ValueError("Maximum hodin za den musí být v rozsahu 1 až 24 h.")
+            except ValueError as exc:
+                self._handle_enroll_form(f"Neplatné nastavení hodin/bonusu: {exc}", status=HTTPStatus.BAD_REQUEST)
                 return
+
+            if "bonus_flags_present" in text_fields:
+                bonus_on_non_working = bool(text_fields.get("bonus_on_non_working_days"))
+                skip_wh = bool(text_fields.get("skip_weekends_and_holidays"))
+            else:
+                bonus_on_non_working = existing.bonus_on_non_working_days if existing else cfg.hours.bonus_on_non_working_days
+                skip_wh = existing.skip_weekends_and_holidays if existing else cfg.hours.skip_weekends_and_holidays
 
             ideal_week_obj: dict[str, Any] | None = None
             xlsx_upload = uploaded_files.get("ideal_week_xlsx")
@@ -2428,7 +2667,6 @@ def create_server(
                     except ValueError:
                         ideal_week_obj = None
 
-            existing = registry.get_user(user_id)
             profile = UserProfile(
                 user_id=user_id,
                 display_name=field("display_name") or (existing.display_name if existing else ""),
@@ -2440,9 +2678,10 @@ def create_server(
                 worksheet_name=worksheet_name,
                 wifi_ssids=ssids,
                 bonus_hours=max(0.0, bonus_hours),
+                bonus_items=bonus_items,
                 max_hours_per_day=max(1, max_hours),
-                skip_weekends_and_holidays=cfg.hours.skip_weekends_and_holidays,
-                bonus_on_non_working_days=cfg.hours.bonus_on_non_working_days,
+                skip_weekends_and_holidays=skip_wh,
+                bonus_on_non_working_days=bonus_on_non_working,
                 calendar_enabled=False if auth_mode == "shared" else cfg.calendar.enabled,
                 calendar_subject=cfg.calendar.subject,
                 ideal_week=ideal_week_obj if ideal_week_obj is not None else (existing.ideal_week if existing else None),
@@ -2505,7 +2744,66 @@ def create_server(
             self.send_header("Location", f"/enroll/{urllib.parse.quote(user_id)}")
             self.end_headers()
 
-        def _handle_enroll_detail(self, raw_user_id: str, show_token: bool = False) -> None:
+        def _handle_enroll_settings_submit(self, raw_user_id: str) -> None:
+            try:
+                user_id = validate_user_id(raw_user_id)
+            except ValueError:
+                self._send_html(HTTPStatus.BAD_REQUEST, "Neplatné ID", "<div class='card'><h1>Neplatné ID uživatele</h1></div>")
+                return
+            profile = registry.get_user(user_id)
+            if profile is None:
+                self._send_html(HTTPStatus.NOT_FOUND, "Nenalezeno", "<div class='card'><h1>Uživatel nenalezen</h1></div>")
+                return
+            try:
+                raw_body = self._read_body(max_bytes=32 * 1024).decode("utf-8")
+                form = urllib.parse.parse_qs(raw_body, keep_blank_values=True)
+                text_fields = {k: (v[0].strip() if v else "") for k, v in form.items()}
+            except (UnicodeDecodeError, ValueError) as exc:
+                self._handle_enroll_detail(user_id, settings_error=str(exc))
+                return
+
+            def sfield(name: str, default: str = "") -> str:
+                val = text_fields.get(name)
+                return val.strip() if val is not None else default
+
+            if cfg.team.enroll_code and not self._is_login_active():
+                provided = sfield("enroll_code")
+                if not hmac.compare_digest(provided, cfg.team.enroll_code):
+                    self._handle_enroll_detail(user_id, settings_error="Neplatný zvací kód týmu.")
+                    return
+
+            try:
+                bonus_hours, bonus_items = _parse_bonus_from_form(
+                    sfield,
+                    text_fields,
+                    profile.bonus_hours,
+                    profile.bonus_items,
+                )
+                max_hours = int(sfield("max_hours_per_day", str(profile.max_hours_per_day)))
+                if max_hours < 1 or max_hours > 24:
+                    raise ValueError("Maximum hodin za den musí být v rozsahu 1 až 24 h.")
+            except ValueError as exc:
+                self._handle_enroll_detail(user_id, settings_error=str(exc))
+                return
+
+            profile.bonus_hours = bonus_hours
+            profile.bonus_items = bonus_items
+            profile.max_hours_per_day = max_hours
+            if "bonus_flags_present" in text_fields:
+                profile.bonus_on_non_working_days = bool(text_fields.get("bonus_on_non_working_days"))
+                profile.skip_weekends_and_holidays = bool(text_fields.get("skip_weekends_and_holidays"))
+            registry.save_user(profile)
+            self.send_response(HTTPStatus.SEE_OTHER)
+            self.send_header("Location", f"/enroll/{urllib.parse.quote(user_id)}?saved=hours")
+            self.end_headers()
+
+        def _handle_enroll_detail(
+            self,
+            raw_user_id: str,
+            show_token: bool = False,
+            saved_flag: str = "",
+            settings_error: str = "",
+        ) -> None:
             try:
                 user_id = validate_user_id(raw_user_id)
             except ValueError:
@@ -2727,6 +3025,7 @@ def create_server(
             def_sd = f"{start_dh:02d}:{start_dm:02d}"
             dur_dm = min(23 * 60 + 59, start_dh * 60 + start_dm + int(round((planned_d if planned_d > 0 else 8.0) * 60)))
             def_ed = f"{dur_dm // 60:02d}:{dur_dm % 60:02d}"
+            bonus_detail_str = format_bonus_detail(profile.bonus_hours, profile.bonus_items)
             manual_card = (
                 "<div id='log-hours' class='card'>"
                 "<h2>⚡ Zapsat hodiny za den (Outlook + Excel)</h2>"
@@ -2738,9 +3037,10 @@ def create_server(
                 "</div>"
                 "<div class='grid'>"
                 "<div><label for='lh-mode'>Režim výkazu</label><select id='lh-mode'>"
-                f"<option value='auto'>Auto (+{profile.bonus_hours:g} h, max {profile.max_hours_per_day} h, přenos)</option>"
+                f"<option value='auto'>Auto ({html.escape(bonus_detail_str)}, max {profile.max_hours_per_day} h, přenos)</option>"
                 "<option value='exact'>Přesné hodiny (bez +bonus)</option>"
                 "</select></div>"
+                f"<div><label for='lh-bonus'>Přípočet / bonus (h)</label><input id='lh-bonus' type='number' step='0.25' min='0' max='12' value='{profile.bonus_hours:g}'></div>"
                 "<div><label for='lh-note'>Poznámka</label><input id='lh-note' placeholder='volitelná poznámka'></div>"
                 "</div>"
                 "<div class='checks'>"
@@ -2802,7 +3102,10 @@ def create_server(
                 "if(dd)dd.addEventListener('click',()=>callApi('/api/users/'+encodeURIComponent(UID)+'/dedupe-calendar',{year:YEAR,apply:false},co,false));"
                 "if(dr)dr.addEventListener('click',()=>callApi('/api/users/'+encodeURIComponent(UID)+'/dedupe-calendar',{year:YEAR,apply:true},co,false));"
                 "const lo=document.getElementById('lh-out');"
-                "function lhPayload(dry){const hr=document.getElementById('lh-hours').value.trim();return {date:document.getElementById('lh-date').value,start_time:document.getElementById('lh-start').value,end_time:hr?'':document.getElementById('lh-end').value,hours:hr?parseFloat(hr):null,excel_mode:document.getElementById('lh-mode').value,note:document.getElementById('lh-note').value,write_calendar:document.getElementById('lh-cal').checked,write_excel:document.getElementById('lh-xls').checked,dry_run:dry};}"
+                "const lhMode=document.getElementById('lh-mode');"
+                "const lhBonus=document.getElementById('lh-bonus');"
+                "if(lhMode&&lhBonus){const syncLh=()=>{lhBonus.disabled=(lhMode.value==='exact');};lhMode.addEventListener('change',syncLh);syncLh();}"
+                "function lhPayload(dry){const hr=document.getElementById('lh-hours').value.trim();const br=(lhBonus&&!lhBonus.disabled)?lhBonus.value.trim():'';return {date:document.getElementById('lh-date').value,start_time:document.getElementById('lh-start').value,end_time:hr?'':document.getElementById('lh-end').value,hours:hr?parseFloat(hr):null,excel_mode:document.getElementById('lh-mode').value,bonus_hours:br!==''?parseFloat(br.replace(',','.')):null,note:document.getElementById('lh-note').value,write_calendar:document.getElementById('lh-cal').checked,write_excel:document.getElementById('lh-xls').checked,dry_run:dry};}"
                 "const lhd=document.getElementById('lh-dry-btn');"
                 "const lhs=document.getElementById('lh-save-btn');"
                 "if(lhd)lhd.addEventListener('click',()=>callApi('/api/users/'+encodeURIComponent(UID)+'/log-hours',lhPayload(true),lo,false));"
@@ -2811,14 +3114,56 @@ def create_server(
                 "</script>"
             )
 
+            saved_banner = ""
+            if saved_flag == "hours":
+                saved_banner = (
+                    "<div class='card' style='border-color:#198754'>"
+                    "<strong>Uloženo:</strong> Nastavení přípočtu (bonusu) a denních limitů bylo aktualizováno."
+                    "</div>"
+                )
+            elif settings_error:
+                saved_banner = (
+                    "<div class='card' style='border-color:#dc3545'>"
+                    f"<strong>Chyba nastavení:</strong> {html.escape(settings_error)}"
+                    "</div>"
+                )
+
+            settings_code_field = (
+                "<label for='set_enroll_code'>Zvací kód týmu</label>"
+                "<input id='set_enroll_code' name='enroll_code' type='password' required autocomplete='off'>"
+                if (cfg.team.enroll_code and not self._is_login_active())
+                else ""
+            )
+            settings_open = " open" if settings_error else ""
+            bonus_settings_card = (
+                f"<details id='bonus-settings' class='card'{settings_open}>"
+                f"<summary>⚙️ Nastavení přípočtu (bonus: {html.escape(bonus_detail_str)}) a denního limitu</summary>"
+                "<p><small class='muted'>Nastavte si přípočet za práci z domova (WFH), dojíždění (commute), práci mimo pracoviště "
+                "nebo vlastní položku. Pro vypnutí bonusu nastavte všechny položky na <code>0</code>.</small></p>"
+                f"<form method='post' action='/enroll/{uid_q_path}/settings'>"
+                f"{settings_code_field}"
+                + _render_bonus_fields_html(
+                    "prof",
+                    profile.bonus_hours,
+                    profile.bonus_items,
+                    profile.bonus_on_non_working_days,
+                    profile.max_hours_per_day,
+                    skip_weekends_and_holidays=profile.skip_weekends_and_holidays,
+                )
+                + "<p style='margin-top:1rem'><button class='btn' type='submit'>Uložit nastavení přípočtu</button></p>"
+                "</form></details>"
+            )
+
             body = (
+                f"{saved_banner}"
                 "<div class='card'>"
                 f"<h1>Profil: {name_esc} (<code>{uid_esc}</code>)</h1>"
                 f"<p>List v Excelu: <strong>{sheet_esc}</strong> | Zdroj: <strong>{html.escape(profile.source)}</strong> | "
-                f"Bonus: <strong>+{profile.bonus_hours:g} h</strong> | Max/den: <strong>{profile.max_hours_per_day} h</strong></p>"
+                f"Přípočet: <strong>{html.escape(bonus_detail_str)}</strong> | Max/den: <strong>{profile.max_hours_per_day} h</strong></p>"
                 "</div>"
                 f"{auth_block if flow.get('status') == 'pending' else ''}"
                 f"{manual_card}"
+                f"{bonus_settings_card}"
                 f"{topup_card}"
                 f"{cal_card}"
                 f"{presence_details}"
@@ -2905,6 +3250,92 @@ def create_server(
             report["user_id"] = user_id
             self._send_json(HTTPStatus.OK, report)
 
+        def _handle_user_settings_get_api(self, raw_user_id: str) -> None:
+            try:
+                user_id = validate_user_id(raw_user_id)
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid user_id"})
+                return
+            profile = registry.get_user(user_id)
+            if profile is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "user not found"})
+                return
+            if not self._authorize_user_action(profile):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "authentication required"})
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "user_id": profile.user_id,
+                    "bonus_hours": profile.bonus_hours,
+                    "bonus_items": list(profile.bonus_items),
+                    "bonus_summary": format_bonus_detail(profile.bonus_hours, profile.bonus_items),
+                    "bonus_on_non_working_days": profile.bonus_on_non_working_days,
+                    "skip_weekends_and_holidays": profile.skip_weekends_and_holidays,
+                    "max_hours_per_day": profile.max_hours_per_day,
+                },
+            )
+
+        def _handle_user_settings_post_api(self, raw_user_id: str) -> None:
+            try:
+                user_id = validate_user_id(raw_user_id)
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid user_id"})
+                return
+            profile = registry.get_user(user_id)
+            if profile is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "user not found"})
+                return
+            if not self._authorize_user_action(profile):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "invalid or missing enroll code / token"})
+                return
+            try:
+                raw = self._read_body(max_bytes=16 * 1024)
+                payload = json.loads(raw.decode("utf-8")) if raw else {}
+                if not isinstance(payload, dict):
+                    raise ValueError("JSON must be an object.")
+                if "bonus_items" in payload:
+                    new_items = normalize_bonus_items(payload.get("bonus_items"))
+                    new_hours = resolve_bonus_hours(payload.get("bonus_hours"), new_items)
+                    if new_hours > 12:
+                        raise ValueError("Celkový denní přípočet (bonus) nesmí překročit 12 h.")
+                    profile.bonus_items = new_items
+                    profile.bonus_hours = new_hours
+                elif "bonus_hours" in payload:
+                    raw_bh = payload.get("bonus_hours")
+                    val = float(raw_bh if raw_bh is not None and str(raw_bh).strip() != "" else 0.0)
+                    if val < 0 or val > 12:
+                        raise ValueError("bonus_hours musí být v rozsahu 0 až 12 h.")
+                    profile.bonus_items = []
+                    profile.bonus_hours = round(val, 2)
+                if "bonus_on_non_working_days" in payload:
+                    profile.bonus_on_non_working_days = bool(payload.get("bonus_on_non_working_days"))
+                if "skip_weekends_and_holidays" in payload:
+                    profile.skip_weekends_and_holidays = bool(payload.get("skip_weekends_and_holidays"))
+                if "max_hours_per_day" in payload:
+                    mh = int(payload.get("max_hours_per_day"))
+                    if mh < 1 or mh > 24:
+                        raise ValueError("max_hours_per_day musí být v rozsahu 1 až 24 h.")
+                    profile.max_hours_per_day = mh
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            saved = registry.save_user(profile)
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "user_id": saved.user_id,
+                    "bonus_hours": saved.bonus_hours,
+                    "bonus_items": list(saved.bonus_items),
+                    "bonus_summary": format_bonus_detail(saved.bonus_hours, saved.bonus_items),
+                    "bonus_on_non_working_days": saved.bonus_on_non_working_days,
+                    "skip_weekends_and_holidays": saved.skip_weekends_and_holidays,
+                    "max_hours_per_day": saved.max_hours_per_day,
+                },
+            )
+
         def _handle_user_log_hours_api(self, raw_user_id: str) -> None:
             try:
                 user_id = validate_user_id(raw_user_id)
@@ -2929,6 +3360,12 @@ def create_server(
                 hours_val = float(raw_hours) if (raw_hours is not None and str(raw_hours).strip() != "") else None
                 start_time = str(payload.get("start_time") or "").strip()
                 end_time = str(payload.get("end_time") or "").strip()
+                raw_bonus = payload.get("bonus_hours")
+                bonus_override = (
+                    float(raw_bonus)
+                    if (raw_bonus is not None and str(raw_bonus).strip() != "")
+                    else None
+                )
                 excel_mode = str(payload.get("excel_mode") or "auto").strip().lower()
                 note = str(payload.get("note") or "").strip()
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
@@ -2947,6 +3384,7 @@ def create_server(
                     end_time=end_time,
                     hours=hours_val,
                     excel_mode=excel_mode,
+                    bonus_hours_override=bonus_override,
                     note=note,
                     ideal_week=profile.ideal_week,
                     write_calendar=bool(payload.get("write_calendar", True)),

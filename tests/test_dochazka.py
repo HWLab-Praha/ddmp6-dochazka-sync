@@ -2898,3 +2898,348 @@ def test_infranet_cert_portal_and_accounts_matrix(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_bonus_items_config_profile_notes_and_bundle(tmp_path: Path) -> None:
+    from dochazka.bundle import enroll_users_from_payload
+    from dochazka.cli import _build_excel_note, build_parser, cmd_users
+    from dochazka.config import format_bonus_detail, normalize_bonus_items, resolve_bonus_hours
+
+    items = normalize_bonus_items(
+        [
+            {"label": "Práce z domova", "hours": 1.5},
+            {"label": "Dojíždění", "hours": 0.5},
+            {"label": "Ignorováno", "hours": 0},
+        ]
+    )
+    assert items == [
+        {"label": "Práce z domova", "hours": 1.5},
+        {"label": "Dojíždění", "hours": 0.5},
+    ]
+    assert resolve_bonus_hours(99.0, items) == 2.0
+    assert format_bonus_detail(2.0, items) == "+2 h (Práce z domova 1.5 h + Dojíždění 0.5 h)"
+    assert format_bonus_detail(0.0, []) == "0 h"
+
+    with pytest.raises(ValueError):
+        normalize_bonus_items([{"label": "Bad", "hours": -1}])
+    with pytest.raises(ValueError):
+        normalize_bonus_items([{"label": "Bad", "hours": 13}])
+
+    cfg_path = tmp_path / "config.json"
+    cfg_data = {
+        "auth": {"tenant_id": "t", "client_id": "c"},
+        "hours": {
+            "bonus_hours": 3,
+            "bonus_items": [
+                {"label": "Práce z domova", "hours": 1},
+                {"label": "Dojíždění", "hours": 1.5},
+            ],
+            "max_hours_per_day": 12,
+            "bonus_on_non_working_days": False,
+        },
+        "excel": {"sharepoint_url": "https://example.invalid/x.xlsx", "worksheet_name": "Test"},
+        "team": {"users_dir": str(tmp_path / "users"), "enroll_code": "kod-bonus"},
+    }
+    cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+    cfg = load_config(cfg_path)
+    assert cfg.hours.bonus_hours == pytest.approx(2.5)
+    assert len(cfg.hours.bonus_items) == 2
+    assert cfg.hours.bonus_on_non_working_days is False
+
+    # Note helper: working day includes breakdown; non-working day with flag false omits bonus
+    alloc_work = allocate_excel_day(
+        date(2026, 9, 25),
+        360.0,
+        bonus_hours=cfg.hours.bonus_hours,
+        bonus_on_non_working_days=False,
+    )
+    note_work = _build_excel_note(cfg, alloc_work)
+    assert "Práce z domova 1 h" in note_work
+    assert "Dojíždění 1.5 h" in note_work
+
+    alloc_wknd = allocate_excel_day(
+        date(2026, 9, 26),
+        240.0,
+        bonus_hours=cfg.hours.bonus_hours,
+        bonus_on_non_working_days=False,
+    )
+    note_wknd = _build_excel_note(cfg, alloc_wknd)
+    assert note_wknd.split(",")[0] == "Práce 4.0 h"
+
+    # Bundle enroll preserves bonus_items and supports explicit bonus_hours=0 override
+    registry = UserRegistry(cfg.team.users_dir)
+    enrolled = enroll_users_from_payload(
+        {
+            "users": [
+                {
+                    "user_id": "bon_items",
+                    "worksheet_name": "Items",
+                    "bonus_items": [{"label": "Dojíždění", "hours": 1.0}, {"label": "Práce mimo pracoviště", "hours": 0.5}],
+                },
+                {
+                    "user_id": "bon_zero",
+                    "worksheet_name": "Zero",
+                    "bonus_hours": 0,
+                },
+            ]
+        },
+        cfg,
+        registry,
+    )
+    by_id = {u.user_id: u for u in enrolled}
+    assert by_id["bon_items"].bonus_hours == pytest.approx(1.5)
+    assert len(by_id["bon_items"].bonus_items) == 2
+    assert by_id["bon_zero"].bonus_hours == 0.0
+    assert by_id["bon_zero"].bonus_items == []
+
+    # Round-trip build_user_config
+    ucfg = build_user_config(cfg, by_id["bon_items"], registry)
+    assert ucfg.hours.bonus_hours == pytest.approx(1.5)
+    assert ucfg.hours.bonus_items == by_id["bon_items"].bonus_items
+
+    # CLI users set-hours
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "users",
+            "set-hours",
+            "bon_zero",
+            "--bonus-item",
+            "Dojíždění=1",
+            "--bonus-item",
+            "Práce z domova=2",
+            "--bonus-on-non-working-days",
+            "true",
+            "--max-hours",
+            "10",
+        ]
+    )
+    assert cmd_users(cfg, args) == 0
+    reloaded = registry.get_user("bon_zero")
+    assert reloaded is not None
+    assert reloaded.bonus_hours == pytest.approx(3.0)
+    assert reloaded.bonus_on_non_working_days is True
+    assert reloaded.max_hours_per_day == 10
+
+    args_zero = parser.parse_args(["users", "set-hours", "bon_zero", "--bonus-hours", "0"])
+    assert cmd_users(cfg, args_zero) == 0
+    reloaded_zero = registry.get_user("bon_zero")
+    assert reloaded_zero is not None
+    assert reloaded_zero.bonus_hours == 0.0
+    assert reloaded_zero.bonus_items == []
+
+
+def test_configurable_bonus_manual_override_api_and_web_ui(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "auth": {"tenant_id": "t", "client_id": "c"},
+                "hours": {"bonus_hours": 3, "max_hours_per_day": 12},
+                "excel": {"sharepoint_url": "https://example.invalid/x.xlsx", "worksheet_name": "Test", "hours_col": "D"},
+                "team": {"users_dir": str(tmp_path / "users"), "enroll_code": "kod-b"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    registry = UserRegistry(cfg.team.users_dir)
+    profile = registry.save_user(
+        UserProfile(
+            user_id="buser",
+            display_name="Bonus User",
+            worksheet_name="Test",
+            source="home_assistant",
+        )
+    )
+    user_cfg = build_user_config(cfg, profile, registry)
+    store = AttendanceStore(registry.user_log_path("buser"))
+
+    # Per-entry bonus override: 0 h and 1.5 h
+    res0 = log_manual_work_entry(
+        cfg=user_cfg,
+        store=store,
+        target_date=date(2026, 9, 25),
+        start_time="08:00",
+        hours=6.0,
+        excel_mode="auto",
+        bonus_hours_override=0.0,
+        write_calendar=False,
+        write_excel=False,
+        dry_run=True,
+    )
+    assert res0["bonus_hours_applied"] == 0.0
+    assert res0["excel_hours"] == 6
+
+    res15 = log_manual_work_entry(
+        cfg=user_cfg,
+        store=store,
+        target_date=date(2026, 9, 25),
+        start_time="08:00",
+        hours=6.0,
+        excel_mode="auto",
+        bonus_hours_override=1.5,
+        write_calendar=False,
+        write_excel=False,
+        dry_run=True,
+    )
+    assert res15["bonus_hours_applied"] == pytest.approx(1.5)
+    assert res15["excel_hours"] == 8  # 7.5 rounds half-up to 8
+
+    with pytest.raises(ValueError):
+        log_manual_work_entry(
+            cfg=user_cfg,
+            store=store,
+            target_date=date(2026, 9, 25),
+            start_time="08:00",
+            hours=6.0,
+            bonus_hours_override=-0.5,
+            write_calendar=False,
+            write_excel=False,
+            dry_run=True,
+        )
+
+    server = create_server(cfg, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect())
+    try:
+        # Unauth GET/POST settings -> 401
+        with pytest.raises(urllib.error.HTTPError) as e_g:
+            opener.open(f"http://127.0.0.1:{port}/api/users/buser/settings")
+        assert e_g.value.code == 401
+
+        with pytest.raises(urllib.error.HTTPError) as e_p:
+            opener.open(
+                urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/users/buser/settings",
+                    data=b'{"bonus_hours":0}',
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+            )
+        assert e_p.value.code == 401
+
+        # Auth POST settings with breakdown items
+        req_set = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/users/buser/settings",
+            data=json.dumps(
+                {
+                    "bonus_items": [
+                        {"label": "Práce z domova", "hours": 1.0},
+                        {"label": "Dojíždění", "hours": 0.5},
+                    ],
+                    "bonus_on_non_working_days": False,
+                    "max_hours_per_day": 10,
+                }
+            ).encode("utf-8"),
+            headers={"Authorization": "Bearer kod-b", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_set) as r_set:
+            d_set = json.loads(r_set.read().decode("utf-8"))
+        assert d_set["ok"] is True
+        assert d_set["bonus_hours"] == pytest.approx(1.5)
+        assert d_set["bonus_on_non_working_days"] is False
+        assert d_set["max_hours_per_day"] == 10
+
+        # GET settings reflects update
+        req_get = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/users/buser/settings",
+            headers={"Authorization": "Bearer kod-b"},
+        )
+        with urllib.request.urlopen(req_get) as r_get:
+            d_get = json.loads(r_get.read().decode("utf-8"))
+        assert "Dojíždění 0.5 h" in d_get["bonus_summary"]
+
+        # Profile HTML renders bonus breakdown controls
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/enroll/buser") as r_prof:
+            prof_html = r_prof.read().decode("utf-8")
+        assert "id='bonus-settings'" in prof_html
+        assert "id='lh-bonus'" in prof_html
+        assert "Dojíždění" in prof_html
+
+        # Form POST /enroll/buser/settings sets custom label + clears non-working bonus flag
+        form_data = urllib.parse.urlencode(
+            {
+                "enroll_code": "kod-b",
+                "bonus_flags_present": "1",
+                "bonus_wfh": "0",
+                "bonus_commute": "1",
+                "bonus_ooo": "0",
+                "bonus_custom_label": "Pohotovost",
+                "bonus_custom_hours": "0.5",
+                "skip_weekends_and_holidays": "1",
+                "max_hours_per_day": "11",
+            }
+        ).encode("utf-8")
+        with pytest.raises(urllib.error.HTTPError) as e_form:
+            opener.open(
+                urllib.request.Request(
+                    f"http://127.0.0.1:{port}/enroll/buser/settings",
+                    data=form_data,
+                    method="POST",
+                )
+            )
+        assert e_form.value.code == 303
+        assert e_form.value.headers.get("Location") == "/enroll/buser?saved=hours"
+        upd_prof = registry.get_user("buser")
+        assert upd_prof is not None
+        assert upd_prof.bonus_hours == pytest.approx(1.5)
+        assert any(it["label"] == "Pohotovost" for it in upd_prof.bonus_items)
+        assert upd_prof.bonus_on_non_working_days is False
+        assert upd_prof.max_hours_per_day == 11
+
+        # POST log-hours with explicit bonus_hours=0 override
+        req_lh = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/users/buser/log-hours",
+            data=json.dumps(
+                {
+                    "date": "2026-09-25",
+                    "start_time": "09:00",
+                    "hours": 5,
+                    "excel_mode": "auto",
+                    "bonus_hours": 0,
+                    "write_calendar": False,
+                    "write_excel": False,
+                    "dry_run": True,
+                }
+            ).encode("utf-8"),
+            headers={"Authorization": "Bearer kod-b", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_lh) as r_lh:
+            d_lh = json.loads(r_lh.read().decode("utf-8"))
+        assert d_lh["bonus_hours_applied"] == 0.0
+        assert d_lh["excel_hours"] == 5
+
+        # Admin generate-config includes custom bonus_hours=0 and bonus_on_non_working_days=False
+        gen_form = urllib.parse.urlencode(
+            {
+                "enroll_code": "kod-b",
+                "user_id": "gen_u",
+                "display_name": "Gen User",
+                "worksheet_name": "Gen",
+                "source": "home_assistant",
+                "auth_mode": "own",
+                "bonus_hours": "0",
+                "max_hours_per_day": "9",
+            }
+        ).encode("utf-8")
+        with urllib.request.urlopen(
+            urllib.request.Request(f"http://127.0.0.1:{port}/admin/generate-config", data=gen_form, method="POST")
+        ) as r_gen:
+            gen_pkg = json.loads(r_gen.read().decode("utf-8"))
+        assert gen_pkg["user"]["bonus_hours"] == 0.0
+        assert gen_pkg["user"]["bonus_on_non_working_days"] is False
+        assert gen_pkg["user"]["max_hours_per_day"] == 9
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

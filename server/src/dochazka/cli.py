@@ -10,7 +10,14 @@ from pathlib import Path
 from typing import Any
 
 from .bundle import apply_setup_bundle, enroll_users_from_payload
-from .config import VALID_SOURCES, AppConfig, load_config
+from .config import (
+    VALID_SOURCES,
+    AppConfig,
+    format_bonus_detail,
+    load_config,
+    normalize_bonus_items,
+    resolve_bonus_hours,
+)
 from .daemon import run_daemon
 from .graph_client import (
     GraphApiError,
@@ -171,11 +178,31 @@ def _resolve_day_attendance(
     return "windows_wifi", store.get_day(target_date)
 
 
+def _parse_bonus_item_specs(raw_specs: list[str] | None) -> list[dict[str, Any]]:
+    if not raw_specs:
+        return []
+    parsed: list[dict[str, Any]] = []
+    for spec in raw_specs:
+        if "=" not in spec:
+            raise ValueError(f"Neplatný formát --bonus-item '{spec}'. Použijte 'Název=hodiny' (např. 'Dojíždění=1').")
+        label, hours_raw = spec.rsplit("=", 1)
+        parsed.append({"label": label.strip(), "hours": float(hours_raw.strip())})
+    return normalize_bonus_items(parsed)
+
+
 def _build_excel_note(cfg: AppConfig, allocation: DailyExcelAllocation) -> str:
     parts: list[str] = []
     if allocation.physical_minutes >= cfg.hours.min_wifi_minutes:
         phys_h = allocation.physical_minutes / 60.0
-        parts.append(f"Práce {phys_h:.1f} h + {cfg.hours.bonus_hours:g} h")
+        effective_bonus = (
+            cfg.hours.bonus_hours
+            if (allocation.is_working_day or cfg.hours.bonus_on_non_working_days)
+            else 0.0
+        )
+        if effective_bonus > 0:
+            parts.append(f"Práce {phys_h:.1f} h {format_bonus_detail(effective_bonus, cfg.hours.bonus_items)}")
+        else:
+            parts.append(f"Práce {phys_h:.1f} h")
     if allocation.carryover_in > 0:
         parts.append(f"přenos +{allocation.carryover_in} h")
     if allocation.carryover_out > 0:
@@ -219,9 +246,10 @@ def _print_day_status(
             dur = (end_dt - start_dt).total_seconds() / 60.0
             print(f"  - {start_dt.strftime('%H:%M')}–{end_dt.strftime('%H:%M')} ({_format_minutes_hm(dur)}, SSID: {ssid})")
 
+    bonus_label = format_bonus_detail(cfg.hours.bonus_hours, cfg.hours.bonus_items)
     print(
         f"Excel (výkaz):     list '{cfg.excel.worksheet_name}' | přenos z minula: {allocation.carryover_in} h | "
-        f"vyděláno dnes (+{cfg.hours.bonus_hours:g} h): {allocation.earned_hours} h | "
+        f"vyděláno dnes ({bonus_label}): {allocation.earned_hours} h | "
         f"zápis do Excelu: {allocation.excel_hours} h (max {cfg.hours.max_hours_per_day} h)"
     )
     if allocation.carryover_out > 0:
@@ -290,6 +318,21 @@ def cmd_enroll(cfg: AppConfig, args: argparse.Namespace) -> int:
         else (existing.ha_active_states if existing else list(cfg.presence.ha_active_states))
     )
     auth_mode = getattr(args, "auth_mode", "own") or "own"
+    cli_bonus_items = _parse_bonus_item_specs(getattr(args, "bonus_item", None))
+    if cli_bonus_items:
+        bonus_items = cli_bonus_items
+        bonus_hours = resolve_bonus_hours(args.bonus_hours, bonus_items)
+    elif args.bonus_hours is not None:
+        bonus_items = []
+        bonus_hours = resolve_bonus_hours(args.bonus_hours, [])
+    else:
+        bonus_items = list(existing.bonus_items) if existing else list(cfg.hours.bonus_items)
+        bonus_hours = resolve_bonus_hours(existing.bonus_hours if existing else cfg.hours.bonus_hours, bonus_items)
+    non_work_arg = getattr(args, "bonus_on_non_working_days", None)
+    if non_work_arg is not None:
+        bonus_on_non_working = non_work_arg == "true"
+    else:
+        bonus_on_non_working = existing.bonus_on_non_working_days if existing else cfg.hours.bonus_on_non_working_days
     profile = UserProfile(
         user_id=user_id,
         display_name=args.name or (existing.display_name if existing else ""),
@@ -300,10 +343,11 @@ def cmd_enroll(cfg: AppConfig, args: argparse.Namespace) -> int:
         webhook_token=existing.webhook_token if existing else "",
         worksheet_name=args.worksheet,
         wifi_ssids=ssids,
-        bonus_hours=cfg.hours.bonus_hours if args.bonus_hours is None else float(args.bonus_hours),
+        bonus_hours=bonus_hours,
+        bonus_items=bonus_items,
         max_hours_per_day=cfg.hours.max_hours_per_day if args.max_hours is None else int(args.max_hours),
         skip_weekends_and_holidays=cfg.hours.skip_weekends_and_holidays,
-        bonus_on_non_working_days=cfg.hours.bonus_on_non_working_days,
+        bonus_on_non_working_days=bonus_on_non_working,
         calendar_enabled=False if auth_mode == "shared" else cfg.calendar.enabled,
         calendar_subject=cfg.calendar.subject,
         ideal_week=ideal_week_obj,
@@ -344,8 +388,45 @@ def cmd_users(cfg: AppConfig, args: argparse.Namespace) -> int:
             status = "aktivní" if u.enabled else "vypnuto"
             print(
                 f"  - {u.user_id:<18} | {u.display_name or '-':<20} | list: {u.worksheet_name:<12} | "
-                f"zdroj: {u.source:<14} | {status:<7} | {ms_ok}"
+                f"zdroj: {u.source:<14} | bonus={format_bonus_detail(u.bonus_hours, u.bonus_items)} | "
+                f"max={u.max_hours_per_day}h | {status:<7} | {ms_ok}"
             )
+        return 0
+
+    if action == "set-hours":
+        u = registry.get_user(args.user_id)
+        if u is None:
+            raise FileNotFoundError(f"Uživatel '{args.user_id}' neexistuje.")
+        if args.clear_bonus_items:
+            u.bonus_items = []
+        cli_items = _parse_bonus_item_specs(args.bonus_item)
+        if cli_items:
+            u.bonus_items = cli_items
+            u.bonus_hours = resolve_bonus_hours(args.bonus_hours, u.bonus_items)
+        elif args.bonus_hours is not None:
+            if not args.clear_bonus_items and u.bonus_items:
+                u.bonus_items = []
+            if args.bonus_hours < 0 or args.bonus_hours > 12:
+                raise ValueError("--bonus-hours musí být v rozsahu 0 až 12 h.")
+            u.bonus_hours = round(float(args.bonus_hours), 2)
+        elif args.clear_bonus_items:
+            u.bonus_hours = 0.0
+        if args.max_hours is not None:
+            if args.max_hours < 1 or args.max_hours > 24:
+                raise ValueError("--max-hours musí být v rozsahu 1 až 24 h.")
+            u.max_hours_per_day = int(args.max_hours)
+        if args.bonus_on_non_working_days is not None:
+            u.bonus_on_non_working_days = args.bonus_on_non_working_days == "true"
+        if args.skip_weekends_and_holidays is not None:
+            u.skip_weekends_and_holidays = args.skip_weekends_and_holidays == "true"
+        saved = registry.save_user(u)
+        print(
+            f"Nastavení hodin uloženo pro '{saved.user_id}': "
+            f"bonus={format_bonus_detail(saved.bonus_hours, saved.bonus_items)}, "
+            f"max={saved.max_hours_per_day} h/den, "
+            f"bonus_vikendy_svatky={saved.bonus_on_non_working_days}, "
+            f"presouvat_vikendy_svatky={saved.skip_weekends_and_holidays}"
+        )
         return 0
 
     if action == "enable":
@@ -1340,7 +1421,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_enroll.add_argument("--macs", help="MAC adresy zařízení (LAN/DHCP) oddělené čárkou.")
     p_enroll.add_argument("--nfc-tags", help="UID NFC karet/čipů oddělené čárkou.")
     p_enroll.add_argument("--ssids", help="Názvy pracovních Wi-Fi oddělené čárkou.")
-    p_enroll.add_argument("--bonus-hours", type=float, help="Přípočet hodin práce z domova.")
+    p_enroll.add_argument("--bonus-hours", type=float, help="Přípočet hodin práce z domova / mimo pracoviště (0 = vypnuto).")
+    p_enroll.add_argument("--bonus-item", action="append", help="Položka přípočtu ve formátu 'Název=hodiny' (lze opakovat).")
+    p_enroll.add_argument("--bonus-on-non-working-days", choices=["true", "false"], help="Zda přičítat bonus i o víkendech a svátcích.")
     p_enroll.add_argument("--max-hours", type=int, help="Maximální denní limit hodin do Excelu.")
     p_enroll.add_argument("--ideal-week", help="Cesta k souboru s plánem pracovní doby (.json nebo .xlsx).")
     p_enroll.add_argument("--ideal-week-sheet", help="Název listu v .xlsx (výchozí: shodný s --worksheet).")
@@ -1393,6 +1476,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_u_dis.add_argument("user_id")
     p_u_rm = p_users_sub.add_parser("remove", help="Odstranit člena týmu i jeho data.")
     p_u_rm.add_argument("user_id")
+    p_u_sh = p_users_sub.add_parser("set-hours", help="Nastavit denní přípočet (bonus) a limity hodin pro člena týmu.")
+    p_u_sh.add_argument("user_id")
+    p_u_sh.add_argument("--bonus-hours", type=float, help="Celkový denní přípočet v hodinách (0 = vypnuto).")
+    p_u_sh.add_argument("--bonus-item", action="append", help="Položka přípočtu ve formátu 'Název=hodiny' (lze opakovat).")
+    p_u_sh.add_argument("--clear-bonus-items", action="store_true", help="Vymazat rozpis položek přípočtu.")
+    p_u_sh.add_argument("--bonus-on-non-working-days", choices=["true", "false"], help="Přičítat přípočet i o víkendech a svátcích.")
+    p_u_sh.add_argument("--skip-weekends-and-holidays", choices=["true", "false"], help="Přesouvat víkendy a svátky do pracovních dnů.")
+    p_u_sh.add_argument("--max-hours", type=int, help="Maximální denní limit hodin do Excelu (1–24).")
 
     sub.add_parser("ha-discover", help="Vyhledat senzory Wi-Fi / person / device_tracker v Home Assistantu.")
 

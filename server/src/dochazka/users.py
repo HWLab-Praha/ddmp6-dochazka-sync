@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .config import VALID_SOURCES, AppConfig
+from .config import VALID_SOURCES, AppConfig, normalize_bonus_items, resolve_bonus_hours
 from .presence import parse_mac_list, parse_tag_list
 
 USER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
@@ -43,6 +43,7 @@ class UserProfile:
     webhook_token: str = field(default_factory=generate_webhook_token)
     wifi_ssids: list[str] = field(default_factory=lambda: ["work-wifi"])
     bonus_hours: float = 3.0
+    bonus_items: list[dict[str, Any]] = field(default_factory=list)
     max_hours_per_day: int = 12
     skip_weekends_and_holidays: bool = True
     bonus_on_non_working_days: bool = True
@@ -67,6 +68,7 @@ class UserProfile:
             "worksheet_name": self.worksheet_name,
             "wifi_ssids": list(self.wifi_ssids),
             "bonus_hours": float(self.bonus_hours),
+            "bonus_items": list(self.bonus_items),
             "max_hours_per_day": int(self.max_hours_per_day),
             "skip_weekends_and_holidays": bool(self.skip_weekends_and_holidays),
             "bonus_on_non_working_days": bool(self.bonus_on_non_working_days),
@@ -105,6 +107,15 @@ class UserProfile:
             ha_states = [str(s).strip() for s in states_raw if str(s).strip()] or ["home", "on"]
         else:
             ha_states = ["home", "on"]
+        raw_bonus_items = data.get("bonus_items")
+        try:
+            bonus_items = normalize_bonus_items(raw_bonus_items)
+        except ValueError:
+            bonus_items = []
+        if bonus_items:
+            bonus_hours = resolve_bonus_hours(data.get("bonus_hours"), bonus_items)
+        else:
+            bonus_hours = max(0.0, float(data.get("bonus_hours", 3.0)))
         return cls(
             user_id=user_id,
             display_name=str(data.get("display_name", "")).strip(),
@@ -116,7 +127,8 @@ class UserProfile:
             webhook_token=str(data.get("webhook_token") or generate_webhook_token()),
             worksheet_name=str(data.get("worksheet_name", "")).strip(),
             wifi_ssids=ssids,
-            bonus_hours=float(data.get("bonus_hours", 3.0)),
+            bonus_hours=bonus_hours,
+            bonus_items=bonus_items,
             max_hours_per_day=int(data.get("max_hours_per_day", 12)),
             skip_weekends_and_holidays=bool(data.get("skip_weekends_and_holidays", True)),
             bonus_on_non_working_days=bool(data.get("bonus_on_non_working_days", True)),
@@ -257,6 +269,7 @@ def build_user_config(base_cfg: AppConfig, profile: UserProfile, registry: UserR
         hours=replace(
             base_cfg.hours,
             bonus_hours=profile.bonus_hours,
+            bonus_items=list(profile.bonus_items),
             max_hours_per_day=profile.max_hours_per_day,
             skip_weekends_and_holidays=profile.skip_weekends_and_holidays,
             bonus_on_non_working_days=profile.bonus_on_non_working_days,

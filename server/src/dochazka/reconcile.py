@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from typing import Any
 
-from .config import AppConfig, CalendarConfig, ExcelConfig
+from .config import AppConfig, CalendarConfig, ExcelConfig, format_bonus_detail
 from .graph_client import (
     GraphApiError,
     GraphClient,
@@ -954,6 +954,7 @@ def log_manual_work_entry(
     end_time: str = "",
     hours: float | None = None,
     excel_mode: str = "auto",
+    bonus_hours_override: float | None = None,
     note: str = "",
     ideal_week: dict[str, Any] | None = None,
     write_calendar: bool = True,
@@ -962,6 +963,12 @@ def log_manual_work_entry(
     client: GraphClient | None = None,
 ) -> dict[str, Any]:
     """Log manual work hours from the web portal into local store, Outlook Calendar, and SharePoint Excel."""
+    if bonus_hours_override is not None:
+        bonus_override_val = float(bonus_hours_override)
+        if bonus_override_val < 0 or bonus_override_val > 12:
+            raise ValueError("Přípočet (bonus_hours) musí být v rozsahu 0 až 12 h.")
+    else:
+        bonus_override_val = None
     start_hm = _parse_time_cell(start_time) if start_time.strip() else None
     if start_hm is None:
         _planned, def_h, def_m, _span = ideal_week_day_plan(
@@ -996,6 +1003,7 @@ def log_manual_work_entry(
     working = is_cz_working_day(target_date)
     h_name = cz_holiday_name(target_date)
 
+    applied_bonus = 0.0
     if mode == "exact":
         earned_exact = min(int(cfg.hours.max_hours_per_day), max(1, int(round(physical_minutes / 60.0))))
         if cfg.hours.skip_weekends_and_holidays and not working:
@@ -1023,11 +1031,13 @@ def log_manual_work_entry(
                 carryover_out=available - excel_h,
             )
     else:
+        effective_bonus_cfg = cfg.hours.bonus_hours if bonus_override_val is None else bonus_override_val
+        applied_bonus = effective_bonus_cfg if (working or cfg.hours.bonus_on_non_working_days) else 0.0
         allocation = allocate_excel_day(
             target_date=target_date,
             connected_minutes=physical_minutes,
             carryover_in=carryover_in,
-            bonus_hours=cfg.hours.bonus_hours,
+            bonus_hours=effective_bonus_cfg,
             max_hours_per_day=cfg.hours.max_hours_per_day,
             min_wifi_minutes=0,
             rounding_mode=cfg.hours.rounding_mode,
@@ -1103,6 +1113,11 @@ def log_manual_work_entry(
                 else:
                     note_parts = [clean_note] if clean_note else []
                     note_parts.append(f"Ruční zápis ({start_dt.strftime('%H:%M')}–{end_dt.strftime('%H:%M')})")
+                    if applied_bonus > 0:
+                        if bonus_override_val is None and cfg.hours.bonus_items:
+                            note_parts.append(f"přípočet {format_bonus_detail(applied_bonus, cfg.hours.bonus_items)}")
+                        else:
+                            note_parts.append(f"přípočet +{applied_bonus:g} h")
                     if allocation.carryover_out > 0:
                         note_parts.append(f"přenos {allocation.carryover_out} h")
                     client.update_attendance_row(
@@ -1139,6 +1154,7 @@ def log_manual_work_entry(
         "physical_minutes": round(physical_minutes, 1),
         "physical_hours": round(physical_minutes / 60.0, 2),
         "excel_mode": mode,
+        "bonus_hours_applied": round(applied_bonus, 2),
         "excel_hours": int(allocation.excel_hours),
         "carryover_in": int(allocation.carryover_in),
         "carryover_out": int(allocation.carryover_out),
