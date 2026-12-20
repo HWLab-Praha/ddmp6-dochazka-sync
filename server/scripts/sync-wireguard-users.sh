@@ -93,7 +93,7 @@ function norm(s) {
     });
   }
 
-  fs.writeFileSync(1, JSON.stringify({ profiles }, null, 2) + '\n');
+  fs.writeFileSync(1, '\n__WG_JSON_BEGIN__\n' + JSON.stringify({ profiles }) + '\n__WG_JSON_END__\n');
   process.stderr.write(`SYNC_SUMMARY matched=${matched} created=${created} total=${profiles.length}\n`);
 })().catch((err) => {
   process.stderr.write(`WG_SYNC_ERROR: ${err && err.message ? err.message : String(err)}\n`);
@@ -107,21 +107,24 @@ docker exec -i -e "USERS_JSON=$USERS_JSON" -e "TUNNEL_NAME=$TUNNEL_NAME" "$WG_CO
   exit 1
 }
 
-if ! python3 - "$TMP_OUT" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert isinstance(d, dict) and isinstance(d.get("profiles"), list)
-PY
-then
-  echo "CHYBA: Neplatný JSON výstup z wg-easy." >&2
-  cat "$TMP_ERR" >&2
-  exit 1
-fi
-
 mkdir -p "$(dirname "$OUT_FILE")"
-chmod 600 "$TMP_OUT"
-mv "$TMP_OUT" "$OUT_FILE"
-chmod 600 "$OUT_FILE"
+python3 - "$TMP_OUT" "$OUT_FILE" <<'PY'
+import json, os, pathlib, sys
+raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+begin = "__WG_JSON_BEGIN__"
+end = "__WG_JSON_END__"
+if begin not in raw or end not in raw:
+    raise SystemExit("Chybí JSON oddělovače ve výstupu wg-easy.")
+json_text = raw.split(begin, 1)[1].split(end, 1)[0].strip()
+data = json.loads(json_text)
+assert isinstance(data, dict) and isinstance(data.get("profiles"), list)
+out_path = pathlib.Path(sys.argv[2])
+tmp_path = out_path.with_suffix(out_path.suffix + ".atomic")
+tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+os.chmod(tmp_path, 0o600)
+os.replace(tmp_path, out_path)
+os.chmod(out_path, 0o600)
+PY
 
 SUMMARY="$(cat "$TMP_ERR")"
 echo "$SUMMARY" | grep -E '^SYNC_SUMMARY ' || echo "SYNC_SUMMARY ok"
