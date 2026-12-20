@@ -1,0 +1,2371 @@
+from __future__ import annotations
+
+import email.parser
+import email.policy
+import hmac
+import html
+import json
+import os
+import re
+import secrets
+import threading
+import urllib.parse
+from datetime import date, datetime
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from .bundle import enroll_users_from_payload, save_site_config_file
+from .config import VALID_SOURCES, AppConfig, SiteConfig, load_site_config, site_config_to_dict
+from .graph_client import GraphApiError, GraphAuth, GraphClient
+from .home_assistant import HomeAssistantClient
+from .ideal_week import (
+    list_employee_sheets,
+    parse_ideal_week_xlsx_bytes,
+    sync_users_from_shared_plan,
+    validate_ideal_week,
+)
+from .presence import discover_lan_devices, dispatch_nfc_scan, parse_mac_list, parse_tag_list
+from .reconcile import (
+    apply_monthly_topup,
+    backfill_calendar_from_excel,
+    compute_monthly_shortfall,
+    dedupe_calendar_events,
+    ideal_week_day_plan,
+    log_manual_work_entry,
+    parse_month_bounds,
+    parse_year_bounds,
+)
+from .tracker import AttendanceStore
+from .users import UserProfile, UserRegistry, build_user_config, generate_webhook_token, validate_user_id
+from .web_auth import SessionManager, WebAuthStore, parse_cookie_header
+
+_ENROLL_STATUS_RE = re.compile(r"^/api/enroll/([^/]+)/status$")
+_ENROLL_PAGE_RE = re.compile(r"^/enroll/([^/]+)$")
+_WEBHOOK_RE = re.compile(r"^/api/webhook/([^/]+)/(checkin|checkout|state)$")
+_USER_SHORTFALL_RE = re.compile(r"^/api/users/([^/]+)/shortfall$")
+_USER_TOPUP_RE = re.compile(r"^/api/users/([^/]+)/topup$")
+_USER_LOG_HOURS_RE = re.compile(r"^/api/users/([^/]+)/log-hours$")
+_USER_BACKFILL_CAL_RE = re.compile(r"^/api/users/([^/]+)/backfill-calendar$")
+_USER_DEDUPE_CAL_RE = re.compile(r"^/api/users/([^/]+)/dedupe-calendar$")
+
+
+class DeviceFlowManager:
+    """Thread-safe tracker for in-flight MSAL device-code enrollments."""
+
+    def __init__(self, base_cfg: AppConfig, registry: UserRegistry) -> None:
+        self.base_cfg = base_cfg
+        self.registry = registry
+        self._lock = threading.Lock()
+        self._flows: dict[str, dict[str, Any]] = {}
+
+    def get_status(self, user_id: str) -> dict[str, Any]:
+        with self._lock:
+            item = self._flows.get(user_id)
+            return dict(item) if item else {"status": "idle"}
+
+    def start_flow(self, profile: UserProfile) -> dict[str, Any]:
+        user_cfg = build_user_config(self.base_cfg, profile, self.registry)
+        auth = GraphAuth(user_cfg.auth)
+        app = auth._get_app()  # noqa: SLF001
+        flow = app.initiate_device_flow(scopes=user_cfg.auth.scopes)
+        if "user_code" not in flow:
+            error_msg = str(flow.get("error_description") or flow.get("error") or "Nepodařilo se zahájit přihlášení.")
+            state = {"status": "error", "error": error_msg}
+            with self._lock:
+                self._flows[profile.user_id] = state
+            return dict(state)
+
+        state = {
+            "status": "pending",
+            "user_code": str(flow.get("user_code", "")),
+            "verification_uri": str(flow.get("verification_uri") or "https://microsoft.com/devicelogin"),
+            "message": str(flow.get("message", "")),
+            "error": "",
+        }
+        with self._lock:
+            self._flows[profile.user_id] = state
+
+        thread = threading.Thread(
+            target=self._poll_flow,
+            args=(profile.user_id, auth, app, flow),
+            daemon=True,
+        )
+        thread.start()
+        return dict(state)
+
+    def _poll_flow(self, user_id: str, auth: GraphAuth, app: Any, flow: dict[str, Any]) -> None:
+        try:
+            result = app.acquire_token_by_device_flow(flow)
+            token = auth._extract_token(result)  # noqa: SLF001
+            claims = dict(result.get("id_token_claims") or {})
+            display_name = str(claims.get("name") or "")
+            email = str(claims.get("preferred_username") or "")
+
+            try:
+                me = GraphClient(token).get_me()
+                display_name = str(me.get("displayName") or display_name)
+                email = str(me.get("userPrincipalName") or me.get("mail") or email)
+            except Exception:  # noqa: BLE001
+                pass
+
+            latest = self.registry.get_user(user_id)
+            if latest is not None:
+                if display_name:
+                    latest.display_name = display_name
+                if email:
+                    latest.email = email
+                latest.enabled = True
+                self.registry.save_user(latest)
+
+            with self._lock:
+                self._flows[user_id] = {
+                    "status": "completed",
+                    "display_name": display_name,
+                    "email": email,
+                    "error": "",
+                }
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                self._flows[user_id] = {
+                    "status": "error",
+                    "error": str(exc),
+                }
+
+
+def _page_shell(title: str, body: str, session: dict[str, Any] | None = None, show_nav: bool = True) -> bytes:
+    esc_title = html.escape(title)
+    nav_html = ""
+    if show_nav:
+        admin_link = "<a href='/admin/plan'>Plán &amp; nastavení</a>" if (session is None or session.get("is_admin")) else ""
+        user_box = ""
+        if session is not None:
+            uname = html.escape(str(session.get("name") or session.get("email") or ""))
+            user_box = (
+                f"<span style='margin-left:auto;display:flex;gap:0.75rem;align-items:center'>"
+                f"<small class='muted'>{uname}</small>"
+                f"<form method='post' action='/logout' style='margin:0'><button class='btn secondary' type='submit' style='padding:0.25rem 0.6rem;font-size:0.85rem'>Odhlásit</button></form>"
+                f"</span>"
+            )
+        nav_html = (
+            "<nav>"
+            "<strong>DDM P6 Docházka</strong>"
+            "<a href='/'>Přehled &amp; zápis</a>"
+            "<a href='/enroll'>Registrace</a>"
+            f"{admin_link}"
+            f"{user_box}"
+            "</nav>"
+        )
+    doc = f"""<!doctype html>
+<html lang="cs">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{esc_title} – DDM P6 Docházka Sync</title>
+  <style>
+    :root {{ color-scheme: light dark; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }}
+    body {{ max-width: 920px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }}
+    h1, h2 {{ margin-top: 0; }}
+    .card {{ border: 1px solid #8884; border-radius: 10px; padding: 1.25rem; margin-bottom: 1.25rem; }}
+    .btn {{ display: inline-block; padding: 0.55rem 1rem; border-radius: 6px; border: 1px solid #0b5ed7; background: #0d6efd; color: #fff; text-decoration: none; cursor: pointer; font-weight: 600; }}
+    .btn.secondary {{ background: transparent; color: #0d6efd; }}
+    .badge {{ display: inline-block; padding: 0.15rem 0.5rem; border-radius: 999px; font-size: 0.85rem; border: 1px solid #8885; }}
+    .ok {{ background: #19875422; border-color: #198754; color: #198754; }}
+    .warn {{ background: #ffc10722; border-color: #d39e00; color: #9c7400; }}
+    .err {{ background: #dc354522; border-color: #dc3545; color: #dc3545; }}
+    table {{ width: 100%; border-collapse: collapse; font-size: 0.95rem; }}
+    th, td {{ text-align: left; padding: 0.5rem; border-bottom: 1px solid #8883; }}
+    label {{ display: block; font-weight: 600; margin-top: 0.9rem; }}
+    input, select, textarea {{ width: 100%; box-sizing: border-box; padding: 0.5rem; margin-top: 0.25rem; border: 1px solid #8886; border-radius: 6px; font: inherit; }}
+    pre {{ background: #8881; padding: 0.75rem; border-radius: 6px; overflow-x: auto; font-size: 0.85rem; }}
+    .code-box {{ font-size: 1.5rem; font-weight: 700; letter-spacing: 0.15em; padding: 0.6rem 1rem; display: inline-block; border: 2px dashed #0d6efd; border-radius: 8px; margin: 0.5rem 0; }}
+    nav {{ margin-bottom: 1.5rem; display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; }}
+    .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.75rem; }}
+    .checks {{ display: flex; gap: 1.25rem; align-items: center; margin-top: 0.75rem; flex-wrap: wrap; }}
+    .checks label {{ display: flex; gap: 0.4rem; align-items: center; font-weight: 500; margin-top: 0; cursor: pointer; }}
+    .checks input {{ width: auto; margin-top: 0; }}
+    details.card summary, details.adv summary {{ cursor: pointer; font-weight: 600; list-style-position: inside; }}
+    details.adv {{ margin-top: 1rem; padding: 0.75rem 1rem; border: 1px dashed #8885; border-radius: 8px; }}
+    small.muted {{ opacity: 0.75; }}
+  </style>
+</head>
+<body>
+  {nav_html}
+  {body}
+</body>
+</html>"""
+    return doc.encode("utf-8")
+
+
+def _parse_bearer_token(auth_header: str) -> str:
+    if not auth_header:
+        return ""
+    parts = auth_header.strip().split(" ", 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1].strip()
+    return ""
+
+
+def _parse_multipart_form(
+    content_type: str,
+    body: bytes,
+) -> tuple[dict[str, str], dict[str, tuple[str, bytes]]]:
+    """Parse multipart/form-data using stdlib email.parser (no cgi dependency)."""
+    header = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
+    msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(header + body)
+    if not msg.is_multipart():
+        raise ValueError("Neplatný formát multipart/form-data.")
+
+    fields: dict[str, str] = {}
+    files: dict[str, tuple[str, bytes]] = {}
+    for part in msg.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        if not name:
+            continue
+        filename = part.get_filename()
+        payload = part.get_payload(decode=True) or b""
+        if filename is not None:
+            files[name] = (filename, payload)
+        else:
+            charset = part.get_content_charset() or "utf-8"
+            fields[name] = payload.decode(charset, errors="replace").strip()
+    return fields, files
+
+
+def _format_plan_badge(plan: dict[str, Any] | None) -> str:
+    if not isinstance(plan, dict):
+        return ""
+    weekly = plan.get("weekly_hours_target")
+    fte = plan.get("fte")
+    if weekly is None and fte is None:
+        return ""
+    try:
+        weekly_str = f"{float(weekly or 0):g}"
+        fte_str = f"{float(fte or 0):.2f}"
+    except (TypeError, ValueError):
+        return ""
+    return html.escape(f"{weekly_str} h/týdně ({fte_str})")
+
+
+def _build_ideal_week_card(plan: dict[str, Any] | None) -> str:
+    if not isinstance(plan, dict):
+        return ""
+    period_label = html.escape(str(plan.get("period_label") or plan.get("period") or "—"))
+    tpl_raw = str(plan.get("template_type") or "")
+    tpl_label = "Pedagogická" if tpl_raw == "pedagogical" else ("Ne-pedagogická" if tpl_raw == "non_pedagogical" else html.escape(tpl_raw or "—"))
+    fte_val = float(plan.get("fte") or 0.0)
+    weekly_val = float(plan.get("weekly_hours_target") or 0.0)
+    days = plan.get("days") if isinstance(plan.get("days"), dict) else {}
+    totals = plan.get("totals") if isinstance(plan.get("totals"), dict) else {}
+
+    day_cells = []
+    for key, label in (
+        ("mon", "Po"),
+        ("tue", "Út"),
+        ("wed", "St"),
+        ("thu", "Čt"),
+        ("fri", "Pá"),
+        ("sat", "So"),
+        ("sun", "Ne"),
+    ):
+        hrs = float((days.get(key) or {}).get("planned_hours") or 0.0)
+        day_cells.append(f"<td>{label}: <strong>{hrs:g} h</strong></td>")
+
+    cat_line = ""
+    if tpl_raw == "pedagogical":
+        pvc = float(totals.get("pvc") or 0.0)
+        dc = float(totals.get("dc") or 0.0)
+        prip = float(totals.get("priprava") or 0.0)
+        cat_line = (
+            f"<p>Kategorie: PVČ <strong>{pvc:g} h</strong> | "
+            f"DČ <strong>{dc:g} h</strong> | "
+            f"Příprava <strong>{prip:g} h</strong></p>"
+        )
+
+    warnings = validate_ideal_week(plan)
+    warn_html = ""
+    if warnings:
+        items = "".join(f"<li>{html.escape(w)}</li>" for w in warnings)
+        warn_html = f"<p><strong style='color:#9c7400'>Upozornění:</strong></p><ul>{items}</ul>"
+
+    return (
+        "<div class='card'>"
+        "<h2>Plán pracovní doby (ideální týden)</h2>"
+        f"<p>Období: <strong>{period_label}</strong> | Šablona: <strong>{tpl_label}</strong> | "
+        f"Úvazek: <strong>{fte_val:.2f}</strong> ({weekly_val:g} h/týdně)</p>"
+        f"<table><tbody><tr>{''.join(day_cells)}</tr></tbody></table>"
+        f"{cat_line}"
+        f"{warn_html}"
+        "</div>"
+    )
+
+
+def _safe_http_url(raw: str) -> str:
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    parsed = urllib.parse.urlparse(text)
+    if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
+        return text
+    return ""
+
+
+def _build_connection_card(site: SiteConfig) -> str:
+    vpn = site.vpn
+    cert_url = _safe_http_url(site.cert_url)
+    wiki_url = _safe_http_url(vpn.wiki_url or site.wiki_url)
+    dl_url = _safe_http_url(vpn.download_url)
+
+    if not vpn.enabled and not cert_url:
+        return ""
+
+    if vpn.enabled:
+        proto = html.escape(vpn.protocol or "WireGuard")
+        summary_title = f"🔒 Připojení z domova přes VPN ({proto})" + (" &amp; lokální certifikát" if cert_url else "")
+    else:
+        summary_title = "🔒 Lokální certifikát pro HTTPS"
+
+    parts: list[str] = []
+    if vpn.enabled:
+        title_esc = html.escape(vpn.title or f"Připojení z domova přes VPN ({vpn.protocol})")
+        tunnel_badge = " <span class='badge ok'>Split-tunnel</span>" if vpn.split_tunnel else ""
+        parts.append(f"<h3 style='margin:0.6rem 0 0.4rem'>{title_esc}{tunnel_badge}</h3>")
+        if vpn.summary:
+            parts.append(f"<p>{html.escape(vpn.summary)}</p>")
+        if vpn.contact:
+            parts.append(f"<p><strong>Jak získat přístup:</strong> {html.escape(vpn.contact)}</p>")
+        if dl_url:
+            parts.append(
+                f"<p><strong>Aplikace:</strong> <a href='{html.escape(dl_url)}' target='_blank' rel='noopener'>"
+                f"{html.escape(dl_url)}</a></p>"
+            )
+        for label, steps in (
+            ("Windows", vpn.steps_windows),
+            ("Linux", vpn.steps_linux),
+            ("Mobil (Android / iOS)", vpn.steps_mobile),
+        ):
+            if steps:
+                items = "".join(f"<li>{html.escape(step)}</li>" for step in steps)
+                parts.append(f"<p style='margin-bottom:0.25rem'><strong>{label}:</strong></p><ul style='margin-top:0.25rem'>{items}</ul>")
+        if vpn.local_wifi_note:
+            parts.append(f"<p><small class='muted'>{html.escape(vpn.local_wifi_note)}</small></p>")
+
+    links: list[str] = []
+    if wiki_url and vpn.enabled:
+        links.append(
+            f"<a class='btn secondary' href='{html.escape(wiki_url)}' target='_blank' rel='noopener'>📖 Podrobný návod VPN ve Wiki</a>"
+        )
+    if cert_url:
+        links.append(
+            f"<a class='btn secondary' href='{html.escape(cert_url)}' target='_blank' rel='noopener'>🔐 Nainstalovat lokální HTTPS certifikát</a>"
+        )
+    if links:
+        parts.append(f"<p style='display:flex;gap:0.5rem;flex-wrap:wrap;margin-top:0.75rem'>{''.join(links)}</p>")
+
+    return f"<details class='card'><summary>{summary_title}</summary>{''.join(parts)}</details>"
+
+
+def _build_user_enroll_package(
+    cfg: AppConfig,
+    site: SiteConfig,
+    user_data: dict[str, Any],
+    *,
+    tz_name: str = "Europe/Prague",
+    include_site: bool = True,
+    include_enroll_code: bool = True,
+) -> dict[str, Any]:
+    package: dict[str, Any] = {
+        "schema": "ddmp6-dochazka-enroll/v1",
+        "generated_at": datetime.now(ZoneInfo(tz_name)).replace(microsecond=0).isoformat(),
+        "instructions": {
+            "human_guide": "client/README.md",
+            "agent_guide": "AGENTS.md",
+            "steps": [
+                "Pokud nejsi na pracovní síti, zapni WireGuard VPN podle sekce 'vpn' (máš-li ji zde).",
+                "Volitelně nainstaluj lokální CA certifikát z 'cert_url' pro důvěryhodné HTTPS.",
+                "Nahraj tento soubor na '<portal_url>/enroll' (nebo jej předej AI agentovi: POST '<portal_url>/api/enroll/import' se start_login=true).",
+                "Pokud máš auth_mode='own', potvrď zobrazený 8znakový kód na https://microsoft.com/devicelogin (tím se připojí i osobní Outlook kalendář).",
+            ],
+        },
+        "user": user_data,
+    }
+    if include_site:
+        sdict = site_config_to_dict(site)
+        package["portal_url"] = sdict["portal_url"]
+        package["cert_url"] = sdict["cert_url"]
+        package["wiki_url"] = sdict["wiki_url"]
+        package["local_wifi_name"] = sdict["local_wifi_name"]
+        package["vpn"] = sdict["vpn"]
+    if include_enroll_code and cfg.team.enroll_code:
+        package["enroll_code"] = cfg.team.enroll_code
+    return package
+
+
+def _safe_try_ha_entities(cfg: AppConfig) -> list[dict[str, str]]:
+    if not cfg.home_assistant.url or not cfg.home_assistant.token:
+        return []
+    try:
+        return HomeAssistantClient(cfg.home_assistant, timeout=5).discover_presence_entities()
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _safe_try_lan_devices(cfg: AppConfig) -> list[dict[str, str]]:
+    try:
+        # Passive read only (no UDP probe or DNS) so /enroll loads immediately
+        return discover_lan_devices(
+            dhcp_leases_paths=list(cfg.presence.dhcp_leases_paths),
+            interface=cfg.presence.lan_interface,
+            probe_cidr="",
+            resolve_hostnames=False,
+        )
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def create_server(
+    cfg: AppConfig,
+    host: str | None = None,
+    port: int | None = None,
+    flow_manager: DeviceFlowManager | None = None,
+) -> ThreadingHTTPServer:
+    registry = UserRegistry(cfg.team.users_dir)
+    flows = flow_manager or DeviceFlowManager(cfg, registry)
+    auth_users_path = cfg.team.auth_users_path or (cfg.team.users_dir.parent / "auth_users.json")
+    shared_plan_path = cfg.team.shared_plan_path or (cfg.team.users_dir.parent / "shared_ideal_week.xlsx")
+    site_config_path = cfg.team.site_config_path or (cfg.team.users_dir.parent / "site_config.json")
+    auth_store = WebAuthStore(auth_users_path)
+    session_secret = cfg.team.session_secret or cfg.team.enroll_code or secrets.token_hex(24)
+    sessions = SessionManager(session_secret)
+    bind_host = host if host is not None else cfg.team.web_host
+    bind_port = port if port is not None else cfg.team.web_port
+    tz = ZoneInfo(cfg.scheduler.timezone)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            print(f"[WEB] {self.address_string()} - {format % args}", flush=True)
+
+        def _site_config(self) -> SiteConfig:
+            return load_site_config(site_config_path)
+
+        def _is_login_active(self) -> bool:
+            return bool(cfg.team.login_required or auth_store.has_accounts())
+
+        def _current_session(self) -> dict[str, Any] | None:
+            raw_tok = parse_cookie_header(self.headers.get("Cookie", ""))
+            return sessions.verify_token(raw_tok)
+
+        def _has_valid_api_bearer(self) -> bool:
+            provided = (
+                _parse_bearer_token(self.headers.get("Authorization", ""))
+                or self.headers.get("X-Enroll-Code", "").strip()
+            )
+            if not provided:
+                return False
+            if cfg.team.enroll_code and hmac.compare_digest(provided, cfg.team.enroll_code):
+                return True
+            for u in registry.list_users():
+                if u.webhook_token and hmac.compare_digest(provided, u.webhook_token):
+                    return True
+            return False
+
+        def _require_login_html(self, target_path: str) -> bool:
+            if not self._is_login_active():
+                return True
+            if self._current_session() is not None:
+                return True
+            nxt = urllib.parse.quote(target_path or "/", safe="/?=&")
+            self.send_response(HTTPStatus.SEE_OTHER)
+            self.send_header("Location", f"/login?next={nxt}")
+            self.end_headers()
+            return False
+
+        def _require_login_api(self) -> bool:
+            if not self._is_login_active():
+                return True
+            if self._current_session() is not None or self._has_valid_api_bearer():
+                return True
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "authentication required"})
+            return False
+
+        def _send_bytes(
+            self,
+            status: int,
+            content_type: str,
+            payload: bytes,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def _send_html(self, status: int, title: str, body: str, show_nav: bool = True) -> None:
+            sess = self._current_session()
+            self._send_bytes(status, "text/html; charset=utf-8", _page_shell(title, body, session=sess, show_nav=show_nav))
+
+        def _send_json(self, status: int, data: dict[str, Any]) -> None:
+            payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(status, "application/json; charset=utf-8", payload)
+
+        def _read_body(self, max_bytes: int = 256 * 1024) -> bytes:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length <= 0:
+                return b""
+            if length > max_bytes:
+                raise ValueError("Požadavek je příliš velký.")
+            return self.rfile.read(length)
+
+        def _safe_next(self, raw: str) -> str:
+            if raw and raw.startswith("/") and not raw.startswith("//"):
+                return raw
+            return "/"
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            query = urllib.parse.parse_qs(parsed.query)
+
+            if path == "/healthz":
+                users = registry.list_users()
+                self._send_json(HTTPStatus.OK, {"status": "ok", "users": len(users)})
+                return
+
+            if path == "/login":
+                nxt = self._safe_next(query.get("next", ["/"])[0])
+                self._handle_login_form(next_url=nxt)
+                return
+
+            m_status = _ENROLL_STATUS_RE.match(path)
+            if m_status:
+                if not self._require_login_api():
+                    return
+                self._handle_enroll_status_api(m_status.group(1))
+                return
+
+            m_short = _USER_SHORTFALL_RE.match(path)
+            if m_short:
+                if not self._require_login_api():
+                    return
+                month_param = query.get("month", [""])[0]
+                self._handle_user_shortfall_api(m_short.group(1), month_param)
+                return
+
+            if not self._require_login_html(self.path):
+                return
+
+            if path == "/":
+                self._handle_dashboard()
+                return
+
+            if path == "/enroll":
+                self._handle_enroll_form()
+                return
+
+            if path == "/enroll/template.json":
+                self._handle_enroll_template_json()
+                return
+
+            if path == "/admin/plan":
+                self._handle_admin_plan_form()
+                return
+
+            m_page = _ENROLL_PAGE_RE.match(path)
+            if m_page:
+                show_token = query.get("new", [""])[0] == "1"
+                self._handle_enroll_detail(m_page.group(1), show_token=show_token)
+                return
+
+            self._send_html(HTTPStatus.NOT_FOUND, "Nenalezeno", "<div class='card'><h1>404 – Nenalezeno</h1></div>")
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+
+            if path == "/login":
+                self._handle_login_submit()
+                return
+
+            if path == "/logout":
+                self._handle_logout()
+                return
+
+            if path == "/api/nfc/scan":
+                self._handle_nfc_scan()
+                return
+
+            m_wh = _WEBHOOK_RE.match(path)
+            if m_wh:
+                self._handle_webhook(m_wh.group(1), m_wh.group(2))
+                return
+
+            if path == "/enroll":
+                if not self._require_login_html("/enroll"):
+                    return
+                self._handle_enroll_submit()
+                return
+
+            if path == "/enroll/import":
+                if not self._require_login_html("/enroll"):
+                    return
+                self._handle_enroll_import_form()
+                return
+
+            if path == "/api/enroll/import":
+                self._handle_enroll_import_api()
+                return
+
+            if path == "/admin/plan":
+                if not self._require_login_html("/admin/plan"):
+                    return
+                self._handle_admin_plan_submit()
+                return
+
+            if path == "/admin/site":
+                if not self._require_login_html("/admin/plan"):
+                    return
+                self._handle_admin_site_submit()
+                return
+
+            if path == "/admin/generate-config":
+                if not self._require_login_html("/admin/plan"):
+                    return
+                self._handle_admin_generate_config()
+                return
+
+            m_topup = _USER_TOPUP_RE.match(path)
+            if m_topup:
+                self._handle_user_topup_api(m_topup.group(1))
+                return
+
+            m_log = _USER_LOG_HOURS_RE.match(path)
+            if m_log:
+                self._handle_user_log_hours_api(m_log.group(1))
+                return
+
+            m_bf = _USER_BACKFILL_CAL_RE.match(path)
+            if m_bf:
+                self._handle_user_backfill_calendar_api(m_bf.group(1))
+                return
+
+            m_ded = _USER_DEDUPE_CAL_RE.match(path)
+            if m_ded:
+                self._handle_user_dedupe_calendar_api(m_ded.group(1))
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+        def _handle_login_form(self, error_msg: str = "", next_url: str = "/", status: int = HTTPStatus.OK) -> None:
+            site = self._site_config()
+            err_html = f"<div class='card' style='border-color:#dc3545'><strong>Chyba:</strong> {html.escape(error_msg)}</div>" if error_msg else ""
+            wiki_label = html.escape(site.wiki_name or "Interní Wiki / BookStack")
+            hint = (
+                "<p><small class='muted'>Zatím nejsou importované žádné účty z BookStacku.</small></p>"
+                if not auth_store.has_accounts()
+                else f"<p><small class='muted'>Použij svůj e-mail (nebo jméno) a heslo z <strong>{wiki_label}</strong>.</small></p>"
+            )
+            title_esc = html.escape(site.org_name or "DDM P6")
+            conn_card = _build_connection_card(site)
+            body = (
+                "<div style='max-width:460px;margin:3.5rem auto'>"
+                f"{err_html}"
+                "<div class='card'>"
+                f"<h1>{title_esc} Docházka</h1>"
+                f"{hint}"
+                "<form method='post' action='/login'>"
+                f"<input type='hidden' name='next' value='{html.escape(next_url)}'>"
+                "<label for='identifier'>E-mail nebo jméno</label>"
+                "<input id='identifier' name='identifier' required autocomplete='username' autofocus>"
+                "<label for='password'>Heslo</label>"
+                "<input id='password' name='password' type='password' required autocomplete='current-password'>"
+                "<p style='margin-top:1.25rem'><button class='btn' type='submit' style='width:100%'>Přihlásit se</button></p>"
+                "</form>"
+                "</div>"
+                f"{conn_card}"
+                "</div>"
+            )
+            self._send_html(status, "Přihlášení", body, show_nav=False)
+
+        def _handle_login_submit(self) -> None:
+            try:
+                raw_body = self._read_body(max_bytes=16 * 1024).decode("utf-8")
+                form = urllib.parse.parse_qs(raw_body, keep_blank_values=True)
+            except (UnicodeDecodeError, ValueError):
+                self._handle_login_form("Neplatný požadavek.", status=HTTPStatus.BAD_REQUEST)
+                return
+            identifier = (form.get("identifier") or [""])[0].strip()
+            password = (form.get("password") or [""])[0]
+            next_url = self._safe_next((form.get("next") or ["/"])[0].strip())
+
+            account = auth_store.authenticate(identifier, password)
+            if account is None:
+                self._handle_login_form("Neplatné jméno/e-mail nebo heslo.", next_url=next_url, status=HTTPStatus.UNAUTHORIZED)
+                return
+
+            tok = sessions.create_token(account)
+            secure = self.headers.get("X-Forwarded-Proto", "").lower() == "https"
+            cookie = f"dochazka_session={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={sessions.ttl_seconds}"
+            if secure:
+                cookie += "; Secure"
+            self.send_response(HTTPStatus.SEE_OTHER)
+            self.send_header("Set-Cookie", cookie)
+            self.send_header("Location", next_url)
+            self.end_headers()
+
+        def _handle_logout(self) -> None:
+            self.send_response(HTTPStatus.SEE_OTHER)
+            self.send_header("Set-Cookie", "dochazka_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+            self.send_header("Location", "/login")
+            self.end_headers()
+
+        def _handle_admin_plan_form(self, message: str = "", error_msg: str = "", status: int = HTTPStatus.OK) -> None:
+            sess = self._current_session()
+            if self._is_login_active() and (sess is None or not sess.get("is_admin")):
+                self._send_html(
+                    HTTPStatus.FORBIDDEN,
+                    "Přístup odepřen",
+                    "<div class='card'><h1>Přístup odepřen</h1><p>Nahrání společného plánu směn může provést pouze administrátor.</p></div>",
+                )
+                return
+            info_html = ""
+            if shared_plan_path.is_file():
+                try:
+                    emp_sheets = list_employee_sheets(shared_plan_path)
+                    info_html = (
+                        f"<p><span class='badge ok'>Nahráno</span> "
+                        f"Dostupných listů zaměstnanců: <strong>{len(emp_sheets)}</strong></p>"
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    info_html = f"<p><span class='badge err'>Chyba čtení</span> {html.escape(str(exc))}</p>"
+            else:
+                info_html = "<p><span class='badge warn'>Zatím nenahráno</span></p>"
+
+            msg_html = f"<div class='card' style='border-color:#198754'>{html.escape(message)}</div>" if message else ""
+            err_html = f"<div class='card' style='border-color:#dc3545'><strong>Chyba:</strong> {html.escape(error_msg)}</div>" if error_msg else ""
+            code_field = (
+                "<label for='enroll_code'>Zvací kód týmu</label>"
+                "<input id='enroll_code' name='enroll_code' type='password' required autocomplete='off'>"
+                if (cfg.team.enroll_code and not self._is_login_active())
+                else ""
+            )
+            site = self._site_config()
+            if site_config_path.is_file():
+                vpn_state = f"VPN ({html.escape(site.vpn.protocol)}): zapnuto" if site.vpn.enabled else "VPN: vypnuto"
+                portal_disp = html.escape(site.portal_url or "—")
+                cert_disp = html.escape(site.cert_url or "—")
+                site_info_html = (
+                    f"<p><span class='badge ok'>Nahráno</span> {vpn_state} | "
+                    f"Portál: <code>{portal_disp}</code> | Certifikát: <code>{cert_disp}</code></p>"
+                )
+            else:
+                site_info_html = "<p><span class='badge warn'>Zatím nenahráno</span> (používají se výchozí hodnoty bez VPN odkazů)</p>"
+
+            gen_allowed = set(cfg.team.allowed_sources)
+            gen_src_catalog = [
+                ("home_assistant", "Home Assistant Mobile App (Wi-Fi senzor)"),
+                ("ha_tracker", "Home Assistant Tracker (person / device_tracker / BLE)"),
+                ("multi", "Kombinace všeho (LAN MAC + NFC + HA)"),
+                ("lan_mac", "LAN / DHCP MAC adresa"),
+                ("nfc", "NFC čip / karta"),
+                ("mqtt", "MQTT události"),
+                ("webhook", "Mobilní webhook (iOS / Android)"),
+            ]
+            gen_src_opts = "".join(
+                f"<option value='{code}'>{html.escape(lbl)}</option>"
+                for code, lbl in gen_src_catalog
+                if (not gen_allowed or code in gen_allowed)
+            )
+            gen_ws_block = "<label for='gen_worksheet'>List v Excelu / plánu směn</label><input id='gen_worksheet' name='worksheet_name' required placeholder='Novak'>"
+            if shared_plan_path.is_file():
+                try:
+                    gen_sheets = list_employee_sheets(shared_plan_path)
+                    if gen_sheets:
+                        opts = ["<option value=''>-- vyberte ze společného plánu --</option>"] + [
+                            f"<option value='{html.escape(s)}'>{html.escape(s)}</option>" for s in gen_sheets
+                        ]
+                        gen_ws_block = (
+                            "<label for='gen_ws_sel'>List v Excelu / plánu směn</label>"
+                            f"<select id='gen_ws_sel' name='worksheet_select'>{''.join(opts)}</select>"
+                            "<input id='gen_worksheet' name='worksheet_name' placeholder='nebo zadejte ručně (např. Novak)'>"
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
+            gen_ha_opts = ["<option value=''>-- vyberte HA entitu (volitelné) --</option>"]
+            for item in _safe_try_ha_entities(cfg):
+                eid = html.escape(item["entity_id"])
+                lbl = html.escape(f"{item['entity_id']} ({item['friendly_name']} | {item['state']})")
+                gen_ha_opts.append(f"<option value='{eid}'>{lbl}</option>")
+            gen_auth_block = ""
+            if cfg.team.shared_auth_user_id:
+                lbl_esc = html.escape(cfg.team.shared_auth_label)
+                gen_auth_block = (
+                    "<label for='gen_auth'>Připojení k Microsoft 365</label>"
+                    "<select id='gen_auth' name='auth_mode'>"
+                    f"<option value='shared'>Svěřuji zápis {lbl_esc} (sdílený účet – jen Excel)</option>"
+                    "<option value='own'>Vlastní Microsoft 365 (osobní Outlook kalendář + Excel)</option>"
+                    "</select>"
+                )
+            else:
+                gen_auth_block = (
+                    "<label for='gen_auth'>Připojení k Microsoft 365</label>"
+                    "<select id='gen_auth' name='auth_mode'>"
+                    "<option value='own'>Vlastní Microsoft 365 (osobní Outlook kalendář + Excel)</option>"
+                    "</select>"
+                )
+            gen_enroll_chk = (
+                "<label><input type='checkbox' name='include_enroll_code' value='1' checked> Přiložit zvací kód týmu (pro automatický import přes AI agenta)</label>"
+                if cfg.team.enroll_code
+                else ""
+            )
+
+            body = (
+                f"{msg_html}{err_html}"
+                "<div class='card'>"
+                "<h1>Společný plán pracovní doby (.xlsx)</h1>"
+                "<p>Admin nahraje <strong>jeden společný soubor</strong> se všemi zaměstnanci. "
+                "Systém automaticky přiřadí odpovídající list stávajícím i novým uživatelům.</p>"
+                f"{info_html}"
+                "<form method='post' action='/admin/plan' enctype='multipart/form-data'>"
+                f"{code_field}"
+                "<label for='shared_xlsx'>Soubor Pracovní doba (.xlsx)</label>"
+                "<input id='shared_xlsx' name='shared_xlsx' type='file' accept='.xlsx' required>"
+                "<p style='margin-top:1rem'><button class='btn' type='submit'>Nahrát a spárovat uživatele</button></p>"
+                "</form>"
+                "</div>"
+                "<div class='card'>"
+                "<h2>📦 Vygenerovat konfigurační soubor pro člena týmu / AI agenta</h2>"
+                "<p>Vytvoří <code>&lt;user_id&gt;.enroll.json</code> s údaji o portálu, certifikátu, WireGuard VPN i nastavení uživatele. "
+                "Uživateli stačí tento soubor + návod (<code>client/README.md</code>) nebo AI agent (<code>AGENTS.md</code>). "
+                "<small class='muted'>Serverová tajemství (<code>HA_TOKEN</code>, session klíč) se nikdy neexportují.</small></p>"
+                "<form method='post' action='/admin/generate-config'>"
+                f"{code_field}"
+                "<div class='grid'>"
+                "<div><label for='gen_uid'>Krátké ID (<code>user_id</code>)</label><input id='gen_uid' name='user_id' required pattern='[a-z0-9][a-z0-9_-]{1,31}' placeholder='jan_novak'></div>"
+                "<div><label for='gen_name'>Celé jméno</label><input id='gen_name' name='display_name' placeholder='Jan Novák'></div>"
+                "</div>"
+                f"{gen_ws_block}"
+                f"{gen_auth_block}"
+                f"<label for='gen_source'>Detekce přítomnosti</label><select id='gen_source' name='source'>{gen_src_opts}</select>"
+                f"<label for='gen_ha_sel'>Home Assistant entita (volitelné)</label><select id='gen_ha_sel' name='ha_entity_select'>{''.join(gen_ha_opts)}</select>"
+                "<input id='gen_ha' name='ha_entity_id' placeholder='nebo ruční ID entity (např. sensor.telefon_wifi_connection)'>"
+                "<div class='checks'>"
+                "<label><input type='checkbox' name='include_site' value='1' checked> Přiložit URL portálu, certifikát a VPN nastavení</label>"
+                f"{gen_enroll_chk}"
+                "</div>"
+                "<p style='margin-top:1rem'><button class='btn' type='submit'>Vygenerovat a stáhnout .enroll.json</button></p>"
+                "</form>"
+                "</div>"
+                "<div class='card'>"
+                "<h2>⚙️ Nastavení portálu a VPN ze souboru (site_config.json)</h2>"
+                "<p>Nahraj privátní konfigurační soubor s interními adresami, nastavením WireGuard VPN a odkazem na lokální certifikát. "
+                "Soubor se uloží mimo Git pouze do <code>data/site_config.json</code> (práva <code>0600</code>).</p>"
+                f"{site_info_html}"
+                "<form method='post' action='/admin/site' enctype='multipart/form-data'>"
+                f"{code_field}"
+                "<label for='site_config_file'>Soubor site_config.json</label>"
+                "<input id='site_config_file' name='site_config_file' type='file' accept='.json' required>"
+                "<p style='margin-top:1rem'><button class='btn' type='submit'>Uložit nastavení portálu a VPN</button></p>"
+                "</form>"
+                "</div>"
+            )
+            self._send_html(status, "Plán & nastavení", body)
+
+        def _handle_admin_generate_config(self) -> None:
+            sess = self._current_session()
+            if self._is_login_active() and (sess is None or not sess.get("is_admin")):
+                self._send_html(HTTPStatus.FORBIDDEN, "Přístup odepřen", "<div class='card'><h1>Přístup odepřen</h1></div>")
+                return
+            try:
+                raw_body = self._read_body(max_bytes=32 * 1024).decode("utf-8")
+                form = urllib.parse.parse_qs(raw_body, keep_blank_values=True)
+            except (UnicodeDecodeError, ValueError):
+                self._handle_admin_plan_form(error_msg="Neplatný požadavek.", status=HTTPStatus.BAD_REQUEST)
+                return
+
+            def gfield(name: str, default: str = "") -> str:
+                vals = form.get(name)
+                return vals[0].strip() if vals else default
+
+            if cfg.team.enroll_code and not self._is_login_active():
+                provided = gfield("enroll_code")
+                if not hmac.compare_digest(provided, cfg.team.enroll_code):
+                    self._handle_admin_plan_form(error_msg="Neplatný zvací kód týmu.", status=HTTPStatus.FORBIDDEN)
+                    return
+
+            try:
+                user_id = validate_user_id(gfield("user_id"))
+            except ValueError as exc:
+                self._handle_admin_plan_form(error_msg=str(exc), status=HTTPStatus.BAD_REQUEST)
+                return
+
+            worksheet_name = gfield("worksheet_name") or gfield("worksheet_select")
+            if not worksheet_name:
+                self._handle_admin_plan_form(error_msg="Vyplňte nebo vyberte list v Excelu.", status=HTTPStatus.BAD_REQUEST)
+                return
+
+            source = gfield("source", cfg.team.allowed_sources[0] if cfg.team.allowed_sources else "home_assistant").lower()
+            if cfg.team.allowed_sources and source not in cfg.team.allowed_sources:
+                source = cfg.team.allowed_sources[0]
+            auth_mode = gfield("auth_mode", "own").lower()
+            if auth_mode not in ("own", "shared") or (auth_mode == "shared" and not cfg.team.shared_auth_user_id):
+                auth_mode = "own"
+            ha_entity = gfield("ha_entity_id") or gfield("ha_entity_select")
+
+            include_site = bool(form.get("include_site"))
+            include_enroll_code = bool(form.get("include_enroll_code"))
+            site = self._site_config()
+
+            user_data: dict[str, Any] = {
+                "user_id": user_id,
+                "display_name": gfield("display_name"),
+                "worksheet_name": worksheet_name,
+                "source": source,
+                "ha_entity_id": ha_entity,
+                "ha_active_states": list(cfg.presence.ha_active_states),
+                "wifi_ssids": list(cfg.wifi.ssids),
+                "auth_mode": auth_mode,
+                "bonus_hours": cfg.hours.bonus_hours,
+                "max_hours_per_day": cfg.hours.max_hours_per_day,
+            }
+            package = _build_user_enroll_package(
+                cfg,
+                site,
+                user_data,
+                tz_name=cfg.scheduler.timezone,
+                include_site=include_site,
+                include_enroll_code=include_enroll_code,
+            )
+            payload = (json.dumps(package, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            self._send_bytes(
+                HTTPStatus.OK,
+                "application/json; charset=utf-8",
+                payload,
+                extra_headers={"Content-Disposition": f'attachment; filename="{user_id}.enroll.json"'},
+            )
+
+        def _handle_admin_site_submit(self) -> None:
+            sess = self._current_session()
+            if self._is_login_active() and (sess is None or not sess.get("is_admin")):
+                self._send_html(HTTPStatus.FORBIDDEN, "Přístup odepřen", "<div class='card'><h1>Přístup odepřen</h1></div>")
+                return
+            content_type = self.headers.get("Content-Type", "")
+            try:
+                if content_type.lower().startswith("multipart/form-data"):
+                    raw_bytes = self._read_body(max_bytes=1024 * 1024)
+                    fields, files = _parse_multipart_form(content_type, raw_bytes)
+                    upload = files.get("site_config_file")
+                    if not upload or not upload[1]:
+                        raise ValueError("Vyberte soubor site_config.json.")
+                    payload = json.loads(upload[1].decode("utf-8"))
+                else:
+                    fields = {}
+                    raw_bytes = self._read_body(max_bytes=1024 * 1024)
+                    payload = json.loads(raw_bytes.decode("utf-8"))
+                if not isinstance(payload, dict):
+                    raise ValueError("Soubor site_config.json musí obsahovat JSON objekt.")
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                self._handle_admin_plan_form(error_msg=str(exc), status=HTTPStatus.BAD_REQUEST)
+                return
+
+            if cfg.team.enroll_code and not self._is_login_active():
+                provided = str(fields.get("enroll_code") or "")
+                if not hmac.compare_digest(provided, cfg.team.enroll_code):
+                    self._handle_admin_plan_form(error_msg="Neplatný zvací kód týmu.", status=HTTPStatus.FORBIDDEN)
+                    return
+
+            try:
+                saved = save_site_config_file(payload, site_config_path)
+            except ValueError as exc:
+                self._handle_admin_plan_form(error_msg=str(exc), status=HTTPStatus.BAD_REQUEST)
+                return
+
+            vpn_lbl = f"zapnuto ({saved.vpn.protocol})" if saved.vpn.enabled else "vypnuto"
+            self._handle_admin_plan_form(message=f"Nastavení portálu uloženo (data/site_config.json). VPN: {vpn_lbl}.")
+
+        def _handle_admin_plan_submit(self) -> None:
+            sess = self._current_session()
+            if self._is_login_active() and (sess is None or not sess.get("is_admin")):
+                self._send_html(HTTPStatus.FORBIDDEN, "Přístup odepřen", "<div class='card'><h1>Přístup odepřen</h1></div>")
+                return
+            content_type = self.headers.get("Content-Type", "")
+            try:
+                if not content_type.lower().startswith("multipart/form-data"):
+                    raise ValueError("Očekáván formulář multipart/form-data.")
+                raw_bytes = self._read_body(max_bytes=10 * 1024 * 1024)
+                fields, files = _parse_multipart_form(content_type, raw_bytes)
+            except ValueError as exc:
+                self._handle_admin_plan_form(error_msg=str(exc), status=HTTPStatus.BAD_REQUEST)
+                return
+
+            if cfg.team.enroll_code and not self._is_login_active():
+                if not hmac.compare_digest(fields.get("enroll_code", ""), cfg.team.enroll_code):
+                    self._handle_admin_plan_form(error_msg="Neplatný zvací kód týmu.", status=HTTPStatus.FORBIDDEN)
+                    return
+
+            upload = files.get("shared_xlsx")
+            if not upload or not upload[1]:
+                self._handle_admin_plan_form(error_msg="Vyberte soubor .xlsx.", status=HTTPStatus.BAD_REQUEST)
+                return
+
+            try:
+                emp_sheets = list_employee_sheets(upload[1])
+                if not emp_sheets:
+                    raise ValueError("V souboru nebyly nalezeny žádné viditelné listy zaměstnanců.")
+                shared_plan_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = shared_plan_path.with_suffix(".xlsx.tmp")
+                tmp.write_bytes(upload[1])
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
+                os.replace(tmp, shared_plan_path)
+                try:
+                    os.chmod(shared_plan_path, 0o600)
+                except OSError:
+                    pass
+                res = sync_users_from_shared_plan(shared_plan_path, registry)
+            except ValueError as exc:
+                self._handle_admin_plan_form(error_msg=str(exc), status=HTTPStatus.BAD_REQUEST)
+                return
+
+            msg = (
+                f"Společný plán uložen: {res['total_sheets']} listů zaměstnanců, "
+                f"spárováno uživatelů: {len(res['matched_users'])}."
+            )
+            self._handle_admin_plan_form(message=msg)
+
+        def _handle_dashboard(self) -> None:
+            users = registry.list_users()
+            notice = ""
+            if not cfg.team.enroll_code:
+                notice = (
+                    "<div class='card' style='border-color:#d39e00'>"
+                    "<strong>Upozornění:</strong> Není nastavený zvací kód <code>TEAM_ENROLL_CODE</code>. "
+                    "Doporučujeme ho nastavit v <code>.env</code>, aby se nemohl přihlásit nikdo mimo tým."
+                    "</div>"
+                )
+
+            rows_html: list[str] = []
+            shortfall_alerts: list[str] = []
+            shortfall_js_users: list[str] = []
+            today = datetime.now(tz).date()
+            for u in users:
+                if u.auth_mode == "shared":
+                    ms_ok = registry.has_effective_token(u, cfg)
+                    lbl = html.escape(cfg.team.shared_auth_label)
+                    ms_badge = f"<span class='badge ok'>Sdílený ({lbl})</span>" if ms_ok else f"<span class='badge warn'>Sdílený ({lbl}, čeká)</span>"
+                else:
+                    ms_ok = registry.has_token_cache(u.user_id)
+                    ms_badge = "<span class='badge ok'>MS365 OK</span>" if ms_ok else "<span class='badge warn'>Čeká na přihlášení</span>"
+                active_badge = "<span class='badge ok'>Aktivní</span>" if u.enabled else "<span class='badge err'>Vypnuto</span>"
+                user_cfg = build_user_config(cfg, u, registry)
+                store = AttendanceStore(registry.user_log_path(u.user_id))
+                day_rec = store.get_day(today)
+                last_sync = day_rec.get("last_sync") if isinstance(day_rec.get("last_sync"), dict) else None
+                sync_text = (
+                    f"{html.escape(str(last_sync.get('synced_at', '')))} ({html.escape(str(last_sync.get('hours', 0)))} h)"
+                    if last_sync
+                    else "—"
+                )
+                carry = store.get_carryover_in(today)
+                rep = compute_monthly_shortfall(
+                    cfg=user_cfg,
+                    store=store,
+                    ideal_week=u.ideal_week,
+                    year=today.year,
+                    month=today.month,
+                    today=today,
+                )
+                if u.enabled:
+                    shortfall_js_users.append(u.user_id)
+                if u.enabled and rep["has_shortfall"]:
+                    hours_badge = f"<span class='badge warn'>Chybí {rep['topup_total_hours']:g} h</span>"
+                    shortfall_alerts.append(
+                        f"<li><strong>{html.escape(u.display_name or u.user_id)}</strong>: "
+                        f"{rep['actual_to_date_hours']:g} / {rep['expected_to_date_hours']:g} h "
+                        f"(dorovnat +{rep['topup_total_hours']:g} h v {len(rep['deficient_days'])} dnech) "
+                        f"— <a href='/enroll/{urllib.parse.quote(u.user_id)}#topup'><strong>Dorovnat jedním klikem →</strong></a></li>"
+                    )
+                else:
+                    hours_badge = "<span class='badge ok'>Minimum OK</span>"
+                hours_cell = (
+                    f"{rep['actual_to_date_hours']:g} / {rep['expected_to_date_hours']:g} h"
+                    f"<br>{hours_badge}"
+                )
+                plan_badge = _format_plan_badge(u.ideal_week)
+                extras: list[str] = []
+                if u.mac_addresses:
+                    extras.append(f"MAC: {len(u.mac_addresses)}")
+                if u.nfc_tags:
+                    extras.append(f"NFC: {len(u.nfc_tags)}")
+                extras_html = (
+                    f"<br><small class='muted'>{html.escape(' | '.join(extras))}</small>"
+                    if extras
+                    else ""
+                )
+                display = html.escape(u.display_name or u.user_id)
+                email = html.escape(u.email)
+                sheet = html.escape(u.worksheet_name)
+                src = html.escape(u.source)
+                uid_esc = html.escape(u.user_id)
+                rows_html.append(
+                    f"<tr>"
+                    f"<td><a href='/enroll/{urllib.parse.quote(u.user_id)}'><strong>{display}</strong></a>"
+                    f"{'<br><small class=\"muted\">' + email + '</small>' if email else ''}</td>"
+                    f"<td><code>{uid_esc}</code></td>"
+                    f"<td>{sheet}{'<br><small class=\"muted\">' + plan_badge + '</small>' if plan_badge else ''}</td>"
+                    f"<td>{src}{extras_html}</td>"
+                    f"<td>{hours_cell}</td>"
+                    f"<td>{ms_badge} {active_badge}</td>"
+                    f"<td>{sync_text}<br><small class='muted'>přenos: {carry} h</small></td>"
+                    f"</tr>"
+                )
+
+            alert_card = ""
+            if shortfall_alerts:
+                alert_card = (
+                    "<div class='card' style='border-color:#d39e00;background:#ffc10715'>"
+                    "<h2>⚠️ Nedostatek hodin v měsíci "
+                    f"{html.escape(today.strftime('%Y-%m'))}</h2>"
+                    f"<ul>{''.join(shortfall_alerts)}</ul>"
+                    "<p><button id='enable-notif-btn' class='btn secondary' type='button'>🔔 Povolit prohlížečová upozornění</button> "
+                    "<small id='notif-status' class='muted'></small></p>"
+                    "</div>"
+                )
+
+            table_html = (
+                "<table><thead><tr><th>Jméno</th><th>ID</th><th>List Excel</th><th>Zdroj</th><th>Hodiny měsíc</th><th>Stav</th><th>Poslední sync</th></tr></thead>"
+                f"<tbody>{''.join(rows_html)}</tbody></table>"
+                if rows_html
+                else "<p>Zatím není zaregistrován žádný člen týmu. Klikněte na tlačítko níže pro přihlášení.</p>"
+            )
+
+            users_js = json.dumps(shortfall_js_users)
+            notif_script = (
+                "<script>"
+                "(function(){"
+                f"const USERS={users_js};"
+                "const btn=document.getElementById('enable-notif-btn');"
+                "const st=document.getElementById('notif-status');"
+                "function updStatus(){if(!st||!('Notification' in window))return;"
+                "st.textContent=Notification.permission==='granted'?'Upozornění povolena':(Notification.permission==='denied'?'Blokováno v prohlížeči':'');}"
+                "if(btn){btn.addEventListener('click',async()=>{if(!('Notification' in window)){if(st)st.textContent='Prohlížeč nepodporuje Notification API.';return;}await Notification.requestPermission();updStatus();checkAll();});updStatus();}"
+                "async function checkAll(){if(!('Notification' in window)||Notification.permission!=='granted')return;"
+                "const day=new Date().toISOString().slice(0,10);"
+                "for(const uid of USERS){try{const r=await fetch('/api/users/'+encodeURIComponent(uid)+'/shortfall');if(!r.ok)continue;const d=await r.json();if(!d.has_shortfall)continue;"
+                "const key='ds_notif_'+uid+'_'+d.month+'_'+day+'_'+d.topup_total_hours;if(localStorage.getItem(key))continue;localStorage.setItem(key,'1');"
+                "const n=new Notification('Docházka DDM P6 – chybí '+d.topup_total_hours+' h ('+uid+')',{body:'Měsíc '+d.month+': '+d.actual_to_date_hours+'/'+d.expected_to_date_hours+' h. Kliknutím dorovnáte dny podle ideálního týdne.',tag:'dochazka-'+uid+'-'+d.month});"
+                "n.onclick=()=>{window.focus();location.href='/enroll/'+encodeURIComponent(uid)+'#topup';n.close();};"
+                "}catch(e){}}}"
+                "checkAll();setInterval(checkAll,15*60*1000);"
+                "})();"
+                "</script>"
+            )
+
+            enabled_users = [u for u in users if u.enabled]
+            quick_log_card = ""
+            if enabled_users:
+                user_opts = "".join(
+                    f"<option value='{html.escape(u.user_id)}'>{html.escape(u.display_name or u.user_id)} ({html.escape(u.worksheet_name)})</option>"
+                    for u in enabled_users
+                )
+                first_u = enabled_users[0]
+                planned_h, start_h, start_m, _span = ideal_week_day_plan(
+                    first_u.ideal_week,
+                    today,
+                    default_hours=8.0,
+                    default_start_hour=cfg.hours.default_start_hour,
+                )
+                def_start = f"{start_h:02d}:{start_m:02d}"
+                dur_h = planned_h if planned_h > 0 else 8.0
+                end_total_m = min(23 * 60 + 59, start_h * 60 + start_m + int(round(dur_h * 60)))
+                def_end = f"{end_total_m // 60:02d}:{end_total_m % 60:02d}"
+                secret_block = (
+                    ""
+                    if self._is_login_active()
+                    else "<div><label for='ql-secret'>Zvací kód týmu / token</label><input id='ql-secret' type='password' autocomplete='off' placeholder='TEAM_ENROLL_CODE nebo token'></div>"
+                )
+                quick_log_card = (
+                    "<div id='quick-log' class='card'>"
+                    "<h2>⚡ Rychlý zápis hodin (Outlook + Excel)</h2>"
+                    "<div class='grid'>"
+                    f"<div><label for='ql-user'>Zaměstnanec</label><select id='ql-user'>{user_opts}</select></div>"
+                    f"<div><label for='ql-date'>Datum</label><input id='ql-date' type='date' value='{today.isoformat()}'></div>"
+                    f"<div><label for='ql-start'>Od</label><input id='ql-start' type='time' value='{def_start}'></div>"
+                    f"<div><label for='ql-end'>Do</label><input id='ql-end' type='time' value='{def_end}'></div>"
+                    "<div><label for='ql-hours'>Nebo hodiny</label><input id='ql-hours' type='number' step='0.5' min='0.5' max='24' placeholder='např. 6'></div>"
+                    "<div><label for='ql-mode'>Režim výkazu</label><select id='ql-mode'>"
+                    f"<option value='auto'>Auto (+{cfg.hours.bonus_hours:g} h, max {cfg.hours.max_hours_per_day} h, přenos)</option>"
+                    "<option value='exact'>Přesné hodiny (bez +bonus)</option>"
+                    "</select></div>"
+                    "</div>"
+                    "<div class='grid'>"
+                    "<div><label for='ql-note'>Poznámka (nepovinné)</label><input id='ql-note' placeholder='např. kroužek, příprava'></div>"
+                    f"{secret_block}"
+                    "</div>"
+                    "<div class='checks'>"
+                    "<label><input id='ql-cal' type='checkbox' checked> Osobní Outlook kalendář</label>"
+                    "<label><input id='ql-xls' type='checkbox' checked> SharePoint výkaz práce</label>"
+                    "</div>"
+                    "<p style='display:flex;gap:0.5rem;flex-wrap:wrap;margin-top:0.9rem'>"
+                    "<button id='ql-dry-btn' class='btn secondary' type='button'>Náhled (dry-run)</button>"
+                    "<button id='ql-save-btn' class='btn' type='button'>Zapsat hodiny</button>"
+                    "</p>"
+                    "<pre id='ql-out' style='display:none'></pre>"
+                    "</div>"
+                    "<script>"
+                    "(function(){"
+                    "const sec=document.getElementById('ql-secret');"
+                    "try{const s=sessionStorage.getItem('ds_secret');if(s&&sec)sec.value=s;}catch(e){}"
+                    "if(sec)sec.addEventListener('change',()=>{try{sessionStorage.setItem('ds_secret',sec.value);}catch(e){}});"
+                    "async function sendLog(dry){const out=document.getElementById('ql-out');out.style.display='block';out.textContent='Ukládám...';"
+                    "const uid=document.getElementById('ql-user').value;"
+                    "const hrsRaw=document.getElementById('ql-hours').value.trim();"
+                    "const body={date:document.getElementById('ql-date').value,start_time:document.getElementById('ql-start').value,end_time:hrsRaw?'':document.getElementById('ql-end').value,hours:hrsRaw?parseFloat(hrsRaw):null,excel_mode:document.getElementById('ql-mode').value,note:document.getElementById('ql-note').value,write_calendar:document.getElementById('ql-cal').checked,write_excel:document.getElementById('ql-xls').checked,dry_run:dry};"
+                    "const h={'Content-Type':'application/json'};const tok=sec?sec.value.trim():'';if(tok)h['Authorization']='Bearer '+tok;"
+                    "try{const r=await fetch('/api/users/'+encodeURIComponent(uid)+'/log-hours',{method:'POST',headers:h,body:JSON.stringify(body)});"
+                    "const d=await r.json();out.textContent='HTTP '+r.status+'\\n'+JSON.stringify(d,null,2);"
+                    "if(!dry&&r.ok){setTimeout(()=>location.reload(),1500);}}catch(e){out.textContent='Chyba: '+e;}}"
+                    "document.getElementById('ql-dry-btn').addEventListener('click',()=>sendLog(true));"
+                    "document.getElementById('ql-save-btn').addEventListener('click',()=>sendLog(false));"
+                    "})();"
+                    "</script>"
+                )
+
+            site = self._site_config()
+            net_label = html.escape(site.local_network_label or "Lokální síť")
+            if site.vpn.enabled:
+                net_label += f" · {html.escape(site.vpn.protocol or 'VPN')}"
+            conn_card = _build_connection_card(site)
+
+            body = (
+                f"{notice}"
+                f"{quick_log_card}"
+                f"{alert_card}"
+                "<div class='card'>"
+                "<h1>Přehled týmu</h1>"
+                f"<p><small class='muted'>{net_label} · denní sync v <strong>{html.escape(cfg.scheduler.sync_time)}</strong> "
+                f"({html.escape(cfg.scheduler.timezone)})</small></p>"
+                f"{table_html}"
+                "<p style='margin-top:1rem'><a class='btn' href='/enroll'>+ Přihlásit se do docházky</a></p>"
+                "</div>"
+                f"{conn_card}"
+                f"{notif_script}"
+            )
+            self._send_html(HTTPStatus.OK, "Přehled týmu", body)
+
+        def _handle_enroll_form(self, error_msg: str = "", status: int = HTTPStatus.OK) -> None:
+            ha_entities = _safe_try_ha_entities(cfg)
+            options_html = ["<option value=''>-- vyberte ze seznamu nebo zadejte níže --</option>"]
+            for item in ha_entities:
+                eid = html.escape(item["entity_id"])
+                label = html.escape(f"{item['entity_id']} ({item['friendly_name']} | stav: {item['state']})")
+                options_html.append(f"<option value='{eid}'>{label}</option>")
+
+            allowed = set(cfg.team.allowed_sources)
+            ha_only = bool(allowed) and allowed.issubset({"home_assistant", "ha_tracker"})
+
+            source_catalog = [
+                ("home_assistant", "Home Assistant Mobile App (Wi-Fi senzor)"),
+                ("ha_tracker", "Home Assistant Tracker (person / device_tracker / BLE)"),
+                ("multi", "Kombinace všeho (doporučeno: LAN MAC + NFC + HA)"),
+                ("lan_mac", "LAN / DHCP MAC adresa (bez aplikace v mobilu)"),
+                ("nfc", "NFC čip / karta u vchodu"),
+                ("mqtt", "MQTT události"),
+                ("webhook", "Mobilní webhook (iOS Zkratky / MacroDroid)"),
+            ]
+            src_options_html = "".join(
+                f"<option value='{code}'>{html.escape(label)}</option>"
+                for code, label in source_catalog
+                if (not allowed or code in allowed)
+            )
+
+            lan_field_html = ""
+            if not ha_only:
+                lan_devices = _safe_try_lan_devices(cfg)
+                lan_options_html = ["<option value=''>-- vyberte zařízení v síti (ARP/DHCP) --</option>"]
+                for dev in lan_devices:
+                    mac_esc = html.escape(dev["mac"])
+                    mac_raw = dev["mac"]
+                    extra = f"{dev['ip']}" + (f" / {dev['hostname']}" if dev.get("hostname") else "")
+                    lan_options_html.append(f"<option value='{mac_esc}'>{html.escape(mac_raw + ' (' + extra + ')')}</option>")
+                lan_field_html = (
+                    "<label for='lan_mac_select'>Vybrat zařízení v lokální síti (volitelné)</label>"
+                    f"<select id='lan_mac_select' name='lan_mac_select'>{''.join(lan_options_html)}</select>"
+                )
+
+            shared_sheets: list[str] = []
+            if shared_plan_path.is_file():
+                try:
+                    shared_sheets = list_employee_sheets(shared_plan_path)
+                except Exception:  # noqa: BLE001
+                    shared_sheets = []
+
+            if shared_sheets:
+                ws_opts = ["<option value=''>-- vyberte svůj list ze společného plánu --</option>"]
+                for sname in shared_sheets:
+                    esc_s = html.escape(sname)
+                    ws_opts.append(f"<option value='{esc_s}'>{esc_s}</option>")
+                worksheet_block = (
+                    "<label for='worksheet_select'>Váš list v Excelu / plánu směn</label>"
+                    f"<select id='worksheet_select' name='worksheet_select'>{''.join(ws_opts)}</select>"
+                    "<input id='worksheet_name' name='worksheet_name' placeholder='nebo zadejte ručně (např. Novak)'>"
+                )
+            else:
+                worksheet_block = (
+                    "<label for='worksheet_name'>Název vašeho listu v Excelu (přesně jako záložka ve výkazu)</label>"
+                    "<input id='worksheet_name' name='worksheet_name' required placeholder='Novak'>"
+                )
+
+            auth_mode_block = ""
+            if cfg.team.shared_auth_user_id:
+                lbl_esc = html.escape(cfg.team.shared_auth_label)
+                auth_mode_block = (
+                    "<label for='auth_mode'>Připojení k Microsoft 365</label>"
+                    "<select id='auth_mode' name='auth_mode'>"
+                    f"<option value='shared'>Svěřuji zápis {lbl_esc} (bez přihlašování M365 – zapisuje do mého listu ve výkazu)</option>"
+                    "<option value='own'>Připojit vlastní účet Microsoft 365 (Outlook kalendář + výkaz)</option>"
+                    "</select>"
+                )
+
+            err_html = f"<div class='card' style='border-color:#dc3545'><strong>Chyba:</strong> {html.escape(error_msg)}</div>" if error_msg else ""
+            code_field = (
+                "<label for='enroll_code'>Zvací kód týmu</label>"
+                "<input id='enroll_code' name='enroll_code' type='password' required autocomplete='off'>"
+                if (cfg.team.enroll_code and not self._is_login_active())
+                else ""
+            )
+            ssids_default = html.escape(", ".join(cfg.wifi.ssids))
+            ha_top_block = (
+                "<label for='ha_entity_select'>Home Assistant senzor přítomnosti</label>"
+                f"<select id='ha_entity_select' name='ha_entity_select'>{''.join(options_html)}</select>"
+                if ha_only
+                else ""
+            )
+            ha_states_default = html.escape(", ".join(cfg.presence.ha_active_states))
+            ha_adv_block = (
+                "<label for='ha_entity_id'>Ruční ID HA entity</label>"
+                "<input id='ha_entity_id' name='ha_entity_id' placeholder='sensor.telefon_wifi_connection'>"
+                "<label for='ha_active_states'>Aktivní stavy pro <code>ha_tracker</code></label>"
+                f"<input id='ha_active_states' name='ha_active_states' value='{ha_states_default}'>"
+                if ha_only
+                else (
+                    "<label for='mac_addresses'>MAC adresy zařízení (oddělené čárkou)</label>"
+                    "<input id='mac_addresses' name='mac_addresses' placeholder='aa:bb:cc:dd:ee:01'>"
+                    "<label for='nfc_tags'>UID NFC karet / čipů (oddělené čárkou)</label>"
+                    "<input id='nfc_tags' name='nfc_tags' placeholder='04:a1:b2:c3:d4:e5:f6'>"
+                    "<label for='ha_entity_select'>Home Assistant senzor / tracker</label>"
+                    f"<select id='ha_entity_select' name='ha_entity_select'>{''.join(options_html)}</select>"
+                    "<label for='ha_entity_id'>…nebo ruční ID entity</label>"
+                    "<input id='ha_entity_id' name='ha_entity_id' placeholder='sensor.telefon_wifi_connection'>"
+                    "<label for='ha_active_states'>Aktivní stavy pro <code>ha_tracker</code></label>"
+                    f"<input id='ha_active_states' name='ha_active_states' value='{ha_states_default}'>"
+                )
+            )
+            plan_note = (
+                "<small class='muted'>Admin už nahrál společný plán – tvůj list se načte automaticky. Jinak můžeš nahrát vlastní:</small>"
+                if shared_sheets
+                else ""
+            )
+            import_code_field = (
+                "<label for='imp_enroll_code'>Zvací kód týmu</label>"
+                "<input id='imp_enroll_code' name='enroll_code' type='password' autocomplete='off'>"
+                if (cfg.team.enroll_code and not self._is_login_active())
+                else ""
+            )
+            import_card = (
+                "<details class='card'><summary>📄 Rychlá registrace z konfiguračního souboru (.json)</summary>"
+                "<p>Můžeš nahrát připravený <code>enroll.json</code> s citlivými údaji (bez vyplňování formuláře). "
+                "Administrátor může nahrát i dávkový soubor s polem <code>users</code>.</p>"
+                "<form method='post' action='/enroll/import' enctype='multipart/form-data'>"
+                f"{import_code_field}"
+                "<label for='enroll_file'>Konfigurační soubor (.json)</label>"
+                "<input id='enroll_file' name='enroll_file' type='file' accept='.json' required>"
+                "<p style='display:flex;gap:0.5rem;flex-wrap:wrap;margin-top:1rem'>"
+                "<button class='btn' type='submit'>Importovat konfiguraci</button>"
+                "<a class='btn secondary' href='/enroll/template.json'>Stáhnout šablonu (.json)</a>"
+                "</p></form></details>"
+            )
+            conn_card = _build_connection_card(self._site_config())
+            body = (
+                f"{err_html}"
+                "<div class='card'>"
+                "<h1>Registrace do docházky</h1>"
+                "<form method='post' action='/enroll' enctype='multipart/form-data'>"
+                f"{code_field}"
+                "<label for='user_id'>Krátké ID (např. <code>jan_novak</code>)</label>"
+                "<input id='user_id' name='user_id' required pattern='[a-z0-9][a-z0-9_-]{1,31}' placeholder='jan_novak'>"
+                "<label for='display_name'>Celé jméno</label>"
+                "<input id='display_name' name='display_name' placeholder='Jan Novák'>"
+                f"{worksheet_block}"
+                f"{auth_mode_block}"
+                "<label for='source'>Detekce přítomnosti</label>"
+                f"<select id='source' name='source'>{src_options_html}</select>"
+                f"{ha_top_block}"
+                f"{lan_field_html}"
+                f"<label for='ideal_week_xlsx'>Plán pracovní doby – vlastní .xlsx (volitelné)</label>{plan_note}"
+                "<input id='ideal_week_xlsx' name='ideal_week_xlsx' type='file' accept='.xlsx'>"
+                "<details class='adv'><summary>Pokročilé nastavení</summary>"
+                f"{ha_adv_block}"
+                "<label for='wifi_ssids'>Názvy pracovní Wi-Fi (oddělené čárkou)</label>"
+                f"<input id='wifi_ssids' name='wifi_ssids' value='{ssids_default}'>"
+                "<label for='bonus_hours'>Přípočet práce z domova na pracovní den (hodiny)</label>"
+                f"<input id='bonus_hours' name='bonus_hours' type='number' step='0.5' min='0' max='12' value='{cfg.hours.bonus_hours:g}'>"
+                "<label for='max_hours_per_day'>Maximum hodin do Excelu za jeden den</label>"
+                f"<input id='max_hours_per_day' name='max_hours_per_day' type='number' min='1' max='24' value='{cfg.hours.max_hours_per_day}'>"
+                "<label for='ideal_week_sheet'>Název listu v nahraném .xlsx (výchozí: shodný s listem Excel)</label>"
+                "<input id='ideal_week_sheet' name='ideal_week_sheet' placeholder='ponechte prázdné pro stejný název'>"
+                "<label for='ideal_week'>…nebo vložit plán jako JSON</label>"
+                "<textarea id='ideal_week' name='ideal_week' rows='4' placeholder='{ ... }'></textarea>"
+                "</details>"
+                "<p style='margin-top:1.25rem'><button class='btn' type='submit'>Uložit registraci</button></p>"
+                "</form>"
+                "</div>"
+                f"{import_card}"
+                f"{conn_card}"
+            )
+            self._send_html(status, "Přihlášení člena týmu", body)
+
+        def _handle_enroll_template_json(self) -> None:
+            if not self._require_login_api():
+                return
+            default_source = cfg.team.allowed_sources[0] if cfg.team.allowed_sources else "home_assistant"
+            template = {
+                "user_id": "jan_novak",
+                "display_name": "Jan Novák",
+                "email": "",
+                "worksheet_name": "Novak",
+                "source": default_source,
+                "ha_entity_id": "sensor.telefon_wifi_connection",
+                "ha_active_states": list(cfg.presence.ha_active_states),
+                "wifi_ssids": list(cfg.wifi.ssids),
+                "auth_mode": "shared" if cfg.team.shared_auth_user_id else "own",
+                "bonus_hours": cfg.hours.bonus_hours,
+                "max_hours_per_day": cfg.hours.max_hours_per_day,
+            }
+            payload = (json.dumps(template, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            self._send_bytes(
+                HTTPStatus.OK,
+                "application/json; charset=utf-8",
+                payload,
+                extra_headers={"Content-Disposition": 'attachment; filename="enroll-template.json"'},
+            )
+
+        def _handle_enroll_import_form(self) -> None:
+            content_type = self.headers.get("Content-Type", "")
+            fields: dict[str, str] = {}
+            try:
+                if content_type.lower().startswith("multipart/form-data"):
+                    raw_bytes = self._read_body(max_bytes=1024 * 1024)
+                    fields, files = _parse_multipart_form(content_type, raw_bytes)
+                    upload = files.get("enroll_file")
+                    if not upload or not upload[1]:
+                        raise ValueError("Vyberte konfigurační soubor .json.")
+                    payload = json.loads(upload[1].decode("utf-8"))
+                else:
+                    raw_bytes = self._read_body(max_bytes=1024 * 1024)
+                    payload = json.loads(raw_bytes.decode("utf-8"))
+                if not isinstance(payload, dict):
+                    raise ValueError("Konfigurační soubor musí obsahovat JSON objekt.")
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                self._handle_enroll_form(f"Chyba importu JSON: {exc}", status=HTTPStatus.BAD_REQUEST)
+                return
+
+            if cfg.team.enroll_code and not self._is_login_active():
+                provided = str(fields.get("enroll_code") or payload.get("enroll_code") or "").strip()
+                if not provided or not hmac.compare_digest(provided, cfg.team.enroll_code):
+                    self._handle_enroll_form("Neplatný zvací kód týmu.", status=HTTPStatus.FORBIDDEN)
+                    return
+
+            sess = self._current_session()
+            allow_batch = (not self._is_login_active()) or bool(sess and sess.get("is_admin"))
+            try:
+                profiles = enroll_users_from_payload(
+                    payload,
+                    cfg,
+                    registry,
+                    shared_plan_path=shared_plan_path,
+                    allow_batch=allow_batch,
+                )
+            except PermissionError as exc:
+                self._handle_enroll_form(str(exc), status=HTTPStatus.FORBIDDEN)
+                return
+            except ValueError as exc:
+                self._handle_enroll_form(str(exc), status=HTTPStatus.BAD_REQUEST)
+                return
+
+            if len(profiles) == 1:
+                profile = profiles[0]
+                if profile.auth_mode == "own" and cfg.auth.client_id and not cfg.auth.client_id.startswith("<"):
+                    try:
+                        flows.start_flow(profile)
+                    except Exception as exc:  # noqa: BLE001
+                        self._handle_enroll_form(f"Profil importován, ale nepodařilo se spustit přihlášení MS365: {exc}")
+                        return
+                self.send_response(HTTPStatus.SEE_OTHER)
+                self.send_header("Location", f"/enroll/{urllib.parse.quote(profile.user_id)}?new=1")
+                self.end_headers()
+                return
+
+            self.send_response(HTTPStatus.SEE_OTHER)
+            self.send_header("Location", "/")
+            self.end_headers()
+
+        def _handle_enroll_import_api(self) -> None:
+            try:
+                raw_bytes = self._read_body(max_bytes=1024 * 1024)
+                payload = json.loads(raw_bytes.decode("utf-8")) if raw_bytes else {}
+                if not isinstance(payload, dict):
+                    raise ValueError("JSON must be an object.")
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            sess = self._current_session()
+            bearer_ok = self._has_valid_api_bearer()
+            body_code = str(payload.get("enroll_code") or "").strip()
+            code_ok = bool(cfg.team.enroll_code and body_code and hmac.compare_digest(body_code, cfg.team.enroll_code))
+            if self._is_login_active() and sess is None and not bearer_ok and not code_ok:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "authentication required"})
+                return
+            if cfg.team.enroll_code and not self._is_login_active() and not bearer_ok and not code_ok:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "invalid or missing enroll code"})
+                return
+
+            allow_batch = (not self._is_login_active()) or bearer_ok or code_ok or bool(sess and sess.get("is_admin"))
+            try:
+                profiles = enroll_users_from_payload(
+                    payload,
+                    cfg,
+                    registry,
+                    shared_plan_path=shared_plan_path,
+                    allow_batch=allow_batch,
+                )
+            except PermissionError as exc:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+                return
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            resp: dict[str, Any] = {"ok": True, "enrolled": [p.user_id for p in profiles]}
+            if (
+                bool(payload.get("start_login"))
+                and len(profiles) == 1
+                and profiles[0].auth_mode == "own"
+                and cfg.auth.client_id
+                and not cfg.auth.client_id.startswith("<")
+            ):
+                try:
+                    resp["device_flow"] = flows.start_flow(profiles[0])
+                except Exception as exc:  # noqa: BLE001
+                    resp["device_flow"] = {"status": "error", "error": str(exc)}
+            self._send_json(HTTPStatus.OK, resp)
+
+        def _handle_enroll_submit(self) -> None:
+            content_type = self.headers.get("Content-Type", "")
+            uploaded_files: dict[str, tuple[str, bytes]] = {}
+            text_fields: dict[str, str] = {}
+
+            try:
+                if content_type.lower().startswith("multipart/form-data"):
+                    raw_bytes = self._read_body(max_bytes=5 * 1024 * 1024)
+                    text_fields, uploaded_files = _parse_multipart_form(content_type, raw_bytes)
+                else:
+                    raw_body = self._read_body().decode("utf-8")
+                    form = urllib.parse.parse_qs(raw_body, keep_blank_values=True)
+                    text_fields = {k: (v[0].strip() if v else "") for k, v in form.items()}
+            except (UnicodeDecodeError, ValueError) as exc:
+                self._handle_enroll_form(str(exc), status=HTTPStatus.BAD_REQUEST)
+                return
+
+            def field(name: str, default: str = "") -> str:
+                val = text_fields.get(name)
+                return val.strip() if val is not None else default
+
+            if cfg.team.enroll_code and not self._is_login_active():
+                provided = field("enroll_code")
+                if not hmac.compare_digest(provided, cfg.team.enroll_code):
+                    self._handle_enroll_form("Neplatný zvací kód týmu.", status=HTTPStatus.FORBIDDEN)
+                    return
+
+            try:
+                user_id = validate_user_id(field("user_id"))
+            except ValueError as exc:
+                self._handle_enroll_form(str(exc), status=HTTPStatus.BAD_REQUEST)
+                return
+
+            worksheet_name = field("worksheet_name") or field("worksheet_select")
+            if not worksheet_name:
+                self._handle_enroll_form("Vyplňte název listu v Excelu.", status=HTTPStatus.BAD_REQUEST)
+                return
+
+            source = field("source", "home_assistant").lower()
+            if cfg.team.allowed_sources and source not in cfg.team.allowed_sources:
+                source = cfg.team.allowed_sources[0]
+            elif source not in VALID_SOURCES or source == "windows_wifi":
+                source = "home_assistant"
+
+            auth_mode = field("auth_mode", "own").lower()
+            if auth_mode not in ("own", "shared"):
+                auth_mode = "own"
+            if auth_mode == "shared" and not cfg.team.shared_auth_user_id:
+                auth_mode = "own"
+
+            ha_entity = field("ha_entity_id") or field("ha_entity_select")
+            default_ssid_str = ", ".join(cfg.wifi.ssids) or "work-wifi"
+            ssids = [s.strip() for s in field("wifi_ssids", default_ssid_str).split(",") if s.strip()] or list(cfg.wifi.ssids) or ["work-wifi"]
+            default_states_str = ", ".join(cfg.presence.ha_active_states) or "home, on"
+            ha_active_states = [s.strip() for s in field("ha_active_states", default_states_str).split(",") if s.strip()] or list(cfg.presence.ha_active_states) or ["home", "on"]
+
+            raw_macs = ", ".join(x for x in (field("mac_addresses"), field("lan_mac_select")) if x)
+            try:
+                mac_addresses = parse_mac_list(raw_macs)
+                nfc_tags = parse_tag_list(field("nfc_tags"))
+            except ValueError as exc:
+                self._handle_enroll_form(str(exc), status=HTTPStatus.BAD_REQUEST)
+                return
+
+            try:
+                bonus_hours = float(field("bonus_hours", str(cfg.hours.bonus_hours)))
+                max_hours = int(field("max_hours_per_day", str(cfg.hours.max_hours_per_day)))
+            except ValueError:
+                self._handle_enroll_form("Neplatné číselné hodnoty pro hodiny.", status=HTTPStatus.BAD_REQUEST)
+                return
+
+            ideal_week_obj: dict[str, Any] | None = None
+            xlsx_upload = uploaded_files.get("ideal_week_xlsx")
+            if xlsx_upload and xlsx_upload[1]:
+                target_sheet = field("ideal_week_sheet") or worksheet_name
+                try:
+                    ideal_week_obj = parse_ideal_week_xlsx_bytes(xlsx_upload[1], target_sheet)
+                except ValueError as exc:
+                    self._handle_enroll_form(f"Chyba při načítání .xlsx plánu pracovní doby: {exc}", status=HTTPStatus.BAD_REQUEST)
+                    return
+            else:
+                ideal_week_raw = field("ideal_week")
+                if ideal_week_raw:
+                    try:
+                        parsed_iw = json.loads(ideal_week_raw)
+                        if not isinstance(parsed_iw, dict):
+                            raise ValueError("JSON musí být objekt.")
+                        ideal_week_obj = parsed_iw
+                    except (json.JSONDecodeError, ValueError) as exc:
+                        self._handle_enroll_form(f"Neplatný JSON pro ideální týden: {exc}", status=HTTPStatus.BAD_REQUEST)
+                        return
+                elif shared_plan_path.is_file():
+                    try:
+                        ideal_week_obj = parse_ideal_week_xlsx_bytes(shared_plan_path.read_bytes(), worksheet_name)
+                    except ValueError:
+                        ideal_week_obj = None
+
+            existing = registry.get_user(user_id)
+            profile = UserProfile(
+                user_id=user_id,
+                display_name=field("display_name") or (existing.display_name if existing else ""),
+                email=existing.email if existing else "",
+                enabled=True,
+                source=source,
+                ha_entity_id=ha_entity,
+                webhook_token=existing.webhook_token if existing else generate_webhook_token(),
+                worksheet_name=worksheet_name,
+                wifi_ssids=ssids,
+                bonus_hours=max(0.0, bonus_hours),
+                max_hours_per_day=max(1, max_hours),
+                skip_weekends_and_holidays=cfg.hours.skip_weekends_and_holidays,
+                bonus_on_non_working_days=cfg.hours.bonus_on_non_working_days,
+                calendar_enabled=False if auth_mode == "shared" else cfg.calendar.enabled,
+                calendar_subject=cfg.calendar.subject,
+                ideal_week=ideal_week_obj if ideal_week_obj is not None else (existing.ideal_week if existing else None),
+                mac_addresses=mac_addresses if mac_addresses else (existing.mac_addresses if existing else []),
+                nfc_tags=nfc_tags if nfc_tags else (existing.nfc_tags if existing else []),
+                ha_active_states=ha_active_states,
+                auth_mode=auth_mode,
+            )
+            registry.save_user(profile)
+
+            if auth_mode == "own" and cfg.auth.client_id and not cfg.auth.client_id.startswith("<"):
+                try:
+                    flows.start_flow(profile)
+                except Exception as exc:  # noqa: BLE001
+                    self._handle_enroll_form(f"Profil uložen, ale nepodařilo se spustit přihlášení MS365: {exc}")
+                    return
+
+            self.send_response(HTTPStatus.SEE_OTHER)
+            self.send_header("Location", f"/enroll/{urllib.parse.quote(user_id)}?new=1")
+            self.end_headers()
+
+        def _handle_enroll_detail(self, raw_user_id: str, show_token: bool = False) -> None:
+            try:
+                user_id = validate_user_id(raw_user_id)
+            except ValueError:
+                self._send_html(HTTPStatus.BAD_REQUEST, "Neplatné ID", "<div class='card'><h1>Neplatné ID uživatele</h1></div>")
+                return
+
+            profile = registry.get_user(user_id)
+            if profile is None:
+                self._send_html(HTTPStatus.NOT_FOUND, "Nenalezeno", "<div class='card'><h1>Uživatel nenalezen</h1></div>")
+                return
+
+            ms_ok = registry.has_effective_token(profile, cfg)
+            flow = flows.get_status(user_id)
+            uid_esc = html.escape(user_id)
+            name_esc = html.escape(profile.display_name or profile.user_id)
+            sheet_esc = html.escape(profile.worksheet_name)
+
+            if profile.auth_mode == "shared":
+                lbl_esc = html.escape(cfg.team.shared_auth_label)
+                status_text = "Sdílený účet připojen ✅" if ms_ok else "Sdílený účet čeká na přihlášení správce"
+                border_col = "#198754" if ms_ok else "#d39e00"
+                auth_block = (
+                    f"<div class='card' style='border-color:{border_col}'>"
+                    f"<h2>{status_text}</h2>"
+                    f"<p>Zápis do výkazu je svěřen <strong>{lbl_esc}</strong> (zapisuje pouze do vašeho listu <strong>{sheet_esc}</strong>, nikoliv do osobního kalendáře správce).</p>"
+                    "</div>"
+                )
+            elif flow.get("status") == "pending":
+                code_esc = html.escape(str(flow.get("user_code", "")))
+                uri_esc = html.escape(str(flow.get("verification_uri", "https://microsoft.com/devicelogin")))
+                auth_block = (
+                    "<div id='ms-status' class='card' style='border-color:#0d6efd'>"
+                    "<h2>Krok 2: Připojte svůj účet Microsoft 365</h2>"
+                    f"<p>1. Otevřete <a href='{uri_esc}' target='_blank' rel='noopener'>{uri_esc}</a></p>"
+                    f"<p>2. Zadejte kód: <span class='code-box'>{code_esc}</span></p>"
+                    "<p><small class='muted'>Stránka se automaticky obnoví, jakmile přihlášení dokončíte.</small></p>"
+                    "</div>"
+                    f"<script>setInterval(async()=>{{try{{const r=await fetch('/api/enroll/{uid_esc}/status');const d=await r.json();if(d.flow_status==='completed'||d.flow_status==='error'||d.ms_connected)location.reload();}}catch(e){{}}}},3000);</script>"
+                )
+            elif ms_ok or flow.get("status") == "completed":
+                email_esc = html.escape(profile.email or str(flow.get("email", "")))
+                auth_block = (
+                    "<div class='card' style='border-color:#198754'>"
+                    "<h2>Microsoft 365 připojeno ✅</h2>"
+                    f"<p>Účet: <strong>{name_esc}</strong> ({email_esc})</p>"
+                    "</div>"
+                )
+            elif flow.get("status") == "error":
+                err_esc = html.escape(str(flow.get("error", "")))
+                auth_block = (
+                    "<div class='card' style='border-color:#dc3545'>"
+                    "<h2>Chyba při přihlášení Microsoft 365</h2>"
+                    f"<p>{err_esc}</p>"
+                    f"<p><a class='btn secondary' href='/enroll'>Zkusit znovu</a></p>"
+                    "</div>"
+                )
+            else:
+                auth_block = (
+                    "<div class='card' style='border-color:#d39e00'>"
+                    "<h2>Microsoft 365 čeká na připojení</h2>"
+                    "<p>Přihlaste se přes CLI (<code>dochazka.py login --user "
+                    f"{uid_esc} --device-code</code>) nebo znovu odešlete formulář.</p>"
+                    "</div>"
+                )
+
+            webhook_block = ""
+            if profile.source == "webhook":
+                if show_token:
+                    tok = html.escape(profile.webhook_token)
+                    host_hdr = html.escape(self.headers.get("Host") or f"localhost:{cfg.team.web_port}")
+                    sample_ssid = html.escape(profile.wifi_ssids[0] if profile.wifi_ssids else (cfg.wifi.ssids[0] if cfg.wifi.ssids else "Work-WiFi"))
+                    webhook_block = (
+                        "<div class='card'>"
+                        "<h2>Nastavení mobilního webhooku (uložte si token!)</h2>"
+                        "<p>Token se z bezpečnostních důvodů zobrazuje pouze bezprostředně po registraci:</p>"
+                        f"<pre>Authorization: Bearer {tok}</pre>"
+                        "<p><strong>Příchod na pracovní Wi-Fi (MacroDroid / Tasker / iOS Zkratky):</strong></p>"
+                        f"<pre>curl -X POST http://{host_hdr}/api/webhook/{uid_esc}/checkin \\\n"
+                        f"  -H \"Authorization: Bearer {tok}\" \\\n"
+                        "  -H \"Content-Type: application/json\" \\\n"
+                        f"  -d '{{\"ssid\":\"{sample_ssid}\"}}'</pre>"
+                        "<p><strong>Odchod z pracovní Wi-Fi:</strong></p>"
+                        f"<pre>curl -X POST http://{host_hdr}/api/webhook/{uid_esc}/checkout \\\n"
+                        f"  -H \"Authorization: Bearer {tok}\"</pre>"
+                        "</div>"
+                    )
+                else:
+                    webhook_block = (
+                        "<div class='card'><h2>Webhook je aktivní</h2>"
+                        "<p><small class='muted'>Pro zobrazení tokenu znovu odešlete formulář na <a href='/enroll'>/enroll</a>.</small></p></div>"
+                    )
+
+            ideal_week_card = _build_ideal_week_card(profile.ideal_week)
+            presence_items: list[str] = []
+            if profile.mac_addresses:
+                presence_items.append(
+                    f"<li><strong>MAC adresy (LAN/DHCP):</strong> {html.escape(', '.join(profile.mac_addresses))}</li>"
+                )
+            if profile.nfc_tags:
+                presence_items.append(
+                    f"<li><strong>NFC tagy:</strong> {html.escape(', '.join(profile.nfc_tags))}</li>"
+                )
+            if profile.ha_entity_id:
+                presence_items.append(
+                    f"<li><strong>HA entita:</strong> <code>{html.escape(profile.ha_entity_id)}</code> "
+                    f"(stavy: {html.escape(', '.join(profile.ha_active_states))})</li>"
+                )
+            presence_card = (
+                "<div class='card'><h2>Metody detekce přítomnosti</h2><ul>"
+                + "".join(presence_items)
+                + "</ul></div>"
+                if presence_items
+                else ""
+            )
+            today = datetime.now(tz).date()
+            cur_month = today.strftime("%Y-%m")
+            user_cfg = build_user_config(cfg, profile, registry)
+            store = AttendanceStore(registry.user_log_path(user_id))
+            shortfall = compute_monthly_shortfall(
+                cfg=user_cfg,
+                store=store,
+                ideal_week=profile.ideal_week,
+                year=today.year,
+                month=today.month,
+                today=today,
+            )
+            def_rows: list[str] = []
+            for item in shortfall["deficient_days"][:31]:
+                def_rows.append(
+                    f"<tr>"
+                    f"<td>{html.escape(item['date'])}</td>"
+                    f"<td>{html.escape(item['weekday_cz'])}</td>"
+                    f"<td>{item['planned_hours']:g} h</td>"
+                    f"<td>{item['actual_hours']:g} h</td>"
+                    f"<td><strong>{item['topup_to_hours']} h</strong></td>"
+                    f"<td>+{item['delta_hours']:g} h</td>"
+                    f"</tr>"
+                )
+            def_table = (
+                "<table><thead><tr><th>Datum</th><th>Den</th><th>Plán</th><th>Aktuálně</th><th>Dorovnat na</th><th>Rozdíl</th></tr></thead>"
+                f"<tbody>{''.join(def_rows)}</tbody></table>"
+                if def_rows
+                else "<p><span class='badge ok'>Všechny pracovní dny k dnešku splňují minimum.</span></p>"
+            )
+            uid_q = urllib.parse.quote(user_id)
+            topup_card = (
+                "<div id='topup' class='card' style='border-color:" + ("#d39e00" if shortfall["has_shortfall"] else "#198754") + "'>"
+                f"<h2>Měsíční minimum hodin ({html.escape(cur_month)})</h2>"
+                f"<p>Odpracováno: <strong>{shortfall['actual_to_date_hours']:g} h</strong> | "
+                f"Minimum k dnešku: <strong>{shortfall['expected_to_date_hours']:g} h</strong> | "
+                f"Fond měsíce: <strong>{shortfall['monthly_target_hours']:g} h</strong> | "
+                f"K dorovnání: <strong>+{shortfall['topup_total_hours']:g} h</strong></p>"
+                f"{def_table}"
+                "<label for='action-secret'>Zvací kód týmu / osobní webhook token (nutný pro zápis)</label>"
+                "<input id='action-secret' type='password' autocomplete='off' placeholder='TEAM_ENROLL_CODE nebo webhook token'>"
+                "<p style='display:flex;flex-wrap:wrap;gap:0.5rem;margin-top:0.8rem'>"
+                "<button id='notif-btn' class='btn secondary' type='button'>🔔 Zapnout upozornění v prohlížeči</button>"
+                "<button id='topup-dry-btn' class='btn secondary' type='button'>Náhled dorovnání (dry-run)</button>"
+                f"<button id='topup-run-btn' class='btn' type='button'>⚡ Dorovnat chybějící dny (+{shortfall['topup_total_hours']:g} h)</button>"
+                "</p>"
+                "<pre id='topup-out' style='display:none'></pre>"
+                "</div>"
+            )
+            cal_card = (
+                "<details id='calendar-sync' class='card'><summary>Zpětný zápis do Outlook kalendáře &amp; kontrola duplicit</summary>"
+                f"<p><small class='muted'>Zpracuje celý rok <strong>{today.year}</strong> najednou "
+                f"(od <code>{today.year}-01-01</code> do <code>{today.year}-12-31</code>).</small></p>"
+                "<p style='display:flex;flex-wrap:wrap;gap:0.5rem;margin-top:0.8rem'>"
+                "<button id='bf-dry-btn' class='btn secondary' type='button'>Náhled zpětného zápisu z Excelu</button>"
+                "<button id='bf-run-btn' class='btn' type='button'>Zapsat dny z výkazu do Outlooku</button>"
+                "<button id='ded-dry-btn' class='btn secondary' type='button'>Zkontrolovat duplicity</button>"
+                "<button id='ded-run-btn' class='btn secondary' type='button'>Smazat nalezené duplicity</button>"
+                "</p>"
+                "<pre id='cal-out' style='display:none'></pre>"
+                "</details>"
+            )
+            planned_d, start_dh, start_dm, _dspan = ideal_week_day_plan(
+                profile.ideal_week,
+                today,
+                default_hours=8.0,
+                default_start_hour=user_cfg.hours.default_start_hour,
+            )
+            def_sd = f"{start_dh:02d}:{start_dm:02d}"
+            dur_dm = min(23 * 60 + 59, start_dh * 60 + start_dm + int(round((planned_d if planned_d > 0 else 8.0) * 60)))
+            def_ed = f"{dur_dm // 60:02d}:{dur_dm % 60:02d}"
+            manual_card = (
+                "<div id='log-hours' class='card'>"
+                "<h2>⚡ Zapsat hodiny za den (Outlook + Excel)</h2>"
+                "<div class='grid'>"
+                f"<div><label for='lh-date'>Datum</label><input id='lh-date' type='date' value='{today.isoformat()}'></div>"
+                f"<div><label for='lh-start'>Od</label><input id='lh-start' type='time' value='{def_sd}'></div>"
+                f"<div><label for='lh-end'>Do</label><input id='lh-end' type='time' value='{def_ed}'></div>"
+                "<div><label for='lh-hours'>Nebo hodiny</label><input id='lh-hours' type='number' step='0.5' min='0.5' max='24' placeholder='např. 6'></div>"
+                "</div>"
+                "<div class='grid'>"
+                "<div><label for='lh-mode'>Režim výkazu</label><select id='lh-mode'>"
+                f"<option value='auto'>Auto (+{profile.bonus_hours:g} h, max {profile.max_hours_per_day} h, přenos)</option>"
+                "<option value='exact'>Přesné hodiny (bez +bonus)</option>"
+                "</select></div>"
+                "<div><label for='lh-note'>Poznámka</label><input id='lh-note' placeholder='volitelná poznámka'></div>"
+                "</div>"
+                "<div class='checks'>"
+                "<label><input id='lh-cal' type='checkbox' checked> Osobní Outlook kalendář</label>"
+                "<label><input id='lh-xls' type='checkbox' checked> SharePoint výkaz práce</label>"
+                "</div>"
+                "<p style='display:flex;gap:0.5rem;flex-wrap:wrap;margin-top:0.8rem'>"
+                "<button id='lh-dry-btn' class='btn secondary' type='button'>Náhled (dry-run)</button>"
+                "<button id='lh-save-btn' class='btn' type='button'>Zapsat hodiny</button>"
+                "</p>"
+                "<pre id='lh-out' style='display:none'></pre>"
+                "</div>"
+            )
+            presence_details = (
+                f"<details class='card'><summary>Nastavení detekce přítomnosti ({html.escape(profile.source)})</summary>"
+                + presence_card.replace("<div class='card'><h2>Metody detekce přítomnosti</h2>", "").replace("</div>", "")
+                + "</details>"
+                if presence_card
+                else ""
+            )
+            ideal_details = (
+                f"<details class='card'><summary>Plán pracovní doby (ideální týden)</summary>"
+                + ideal_week_card.replace("<div class='card'><h2>Plán pracovní doby (ideální týden)</h2>", "").replace("</div>", "")
+                + "</details>"
+                if ideal_week_card
+                else ""
+            )
+            webhook_wrapped = (
+                webhook_block
+                if (show_token or not webhook_block)
+                else f"<details class='card'><summary>Mobilní webhook</summary>{webhook_block.replace('<div class=\'card\'>', '').replace('</div>', '')}</details>"
+            )
+            actions_js = (
+                "<script>"
+                "(function(){"
+                f"const UID={json.dumps(user_id)};"
+                f"const MONTH={json.dumps(cur_month)};"
+                f"const YEAR={today.year};"
+                "const secEl=document.getElementById('action-secret');"
+                "try{const saved=sessionStorage.getItem('ds_secret');if(saved&&secEl)secEl.value=saved;}catch(e){}"
+                "if(secEl)secEl.addEventListener('change',()=>{try{sessionStorage.setItem('ds_secret',secEl.value);}catch(e){}});"
+                "function getHeaders(){const h={'Content-Type':'application/json'};const s=secEl?secEl.value.trim():'';if(s)h['Authorization']='Bearer '+s;return h;}"
+                "function show(el,obj){el.style.display='block';el.textContent=typeof obj==='string'?obj:JSON.stringify(obj,null,2);}"
+                "async function callApi(url,body,outEl,reloadOnOk){show(outEl,'Pracuji...');try{const r=await fetch(url,{method:'POST',headers:getHeaders(),body:JSON.stringify(body)});const d=await r.json();show(outEl,'HTTP '+r.status+'\\n'+JSON.stringify(d,null,2));if(reloadOnOk&&r.ok&&!body.dry_run&&body.apply!==false){setTimeout(()=>location.reload(),1500);}}catch(e){show(outEl,'Chyba: '+e);}}"
+                "const nb=document.getElementById('notif-btn');"
+                "if(nb)nb.addEventListener('click',async()=>{if(!('Notification' in window)){show(document.getElementById('topup-out'),'Prohlížeč nepodporuje Notification API.');return;}const p=await Notification.requestPermission();show(document.getElementById('topup-out'),'Stav oprávnění upozornění: '+p);});"
+                "const td=document.getElementById('topup-dry-btn');"
+                "const tr=document.getElementById('topup-run-btn');"
+                "const to=document.getElementById('topup-out');"
+                "if(td)td.addEventListener('click',()=>callApi('/api/users/'+encodeURIComponent(UID)+'/topup',{month:MONTH,dry_run:true},to,false));"
+                "if(tr)tr.addEventListener('click',()=>callApi('/api/users/'+encodeURIComponent(UID)+'/topup',{month:MONTH,dry_run:false},to,true));"
+                "const co=document.getElementById('cal-out');"
+                "const bd=document.getElementById('bf-dry-btn');"
+                "const br=document.getElementById('bf-run-btn');"
+                "const dd=document.getElementById('ded-dry-btn');"
+                "const dr=document.getElementById('ded-run-btn');"
+                "if(bd)bd.addEventListener('click',()=>callApi('/api/users/'+encodeURIComponent(UID)+'/backfill-calendar',{year:YEAR,dry_run:true},co,false));"
+                "if(br)br.addEventListener('click',()=>callApi('/api/users/'+encodeURIComponent(UID)+'/backfill-calendar',{year:YEAR,dry_run:false},co,false));"
+                "if(dd)dd.addEventListener('click',()=>callApi('/api/users/'+encodeURIComponent(UID)+'/dedupe-calendar',{year:YEAR,apply:false},co,false));"
+                "if(dr)dr.addEventListener('click',()=>callApi('/api/users/'+encodeURIComponent(UID)+'/dedupe-calendar',{year:YEAR,apply:true},co,false));"
+                "const lo=document.getElementById('lh-out');"
+                "function lhPayload(dry){const hr=document.getElementById('lh-hours').value.trim();return {date:document.getElementById('lh-date').value,start_time:document.getElementById('lh-start').value,end_time:hr?'':document.getElementById('lh-end').value,hours:hr?parseFloat(hr):null,excel_mode:document.getElementById('lh-mode').value,note:document.getElementById('lh-note').value,write_calendar:document.getElementById('lh-cal').checked,write_excel:document.getElementById('lh-xls').checked,dry_run:dry};}"
+                "const lhd=document.getElementById('lh-dry-btn');"
+                "const lhs=document.getElementById('lh-save-btn');"
+                "if(lhd)lhd.addEventListener('click',()=>callApi('/api/users/'+encodeURIComponent(UID)+'/log-hours',lhPayload(true),lo,false));"
+                "if(lhs)lhs.addEventListener('click',()=>callApi('/api/users/'+encodeURIComponent(UID)+'/log-hours',lhPayload(false),lo,true));"
+                "})();"
+                "</script>"
+            )
+
+            body = (
+                "<div class='card'>"
+                f"<h1>Profil: {name_esc} (<code>{uid_esc}</code>)</h1>"
+                f"<p>List v Excelu: <strong>{sheet_esc}</strong> | Zdroj: <strong>{html.escape(profile.source)}</strong> | "
+                f"Bonus: <strong>+{profile.bonus_hours:g} h</strong> | Max/den: <strong>{profile.max_hours_per_day} h</strong></p>"
+                "</div>"
+                f"{auth_block if flow.get('status') == 'pending' else ''}"
+                f"{manual_card}"
+                f"{topup_card}"
+                f"{cal_card}"
+                f"{presence_details}"
+                f"{ideal_details}"
+                f"{'' if flow.get('status') == 'pending' else auth_block}"
+                f"{webhook_wrapped}"
+                "<p><a class='btn secondary' href='/'>← Zpět na přehled týmu</a></p>"
+                f"{actions_js}"
+            )
+            self._send_html(HTTPStatus.OK, f"Registrace {user_id}", body)
+
+        def _handle_enroll_status_api(self, raw_user_id: str) -> None:
+            try:
+                user_id = validate_user_id(raw_user_id)
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid user_id"})
+                return
+            profile = registry.get_user(user_id)
+            if profile is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "user not found"})
+                return
+            flow = flows.get_status(user_id)
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "enrolled": True,
+                    "user_id": profile.user_id,
+                    "display_name": profile.display_name,
+                    "email": profile.email,
+                    "ms_connected": registry.has_token_cache(user_id),
+                    "flow_status": flow.get("status", "idle"),
+                    "user_code": flow.get("user_code", ""),
+                    "verification_uri": flow.get("verification_uri", ""),
+                    "error": flow.get("error", ""),
+                },
+            )
+
+        def _authorize_user_action(self, profile: UserProfile) -> bool:
+            if self._current_session() is not None:
+                return True
+            provided = (
+                _parse_bearer_token(self.headers.get("Authorization", ""))
+                or self.headers.get("X-Enroll-Code", "").strip()
+            )
+            if not provided:
+                return False
+            if cfg.team.enroll_code and hmac.compare_digest(provided, cfg.team.enroll_code):
+                return True
+            if profile.webhook_token and hmac.compare_digest(provided, profile.webhook_token):
+                return True
+            return False
+
+        def _try_user_graph_client(self, user_cfg: AppConfig) -> GraphClient | None:
+            if not user_cfg.auth.token_cache_path.is_file():
+                return None
+            try:
+                auth = GraphAuth(user_cfg.auth)
+                token = auth.acquire_token(interactive_ok=False)
+                return GraphClient(token)
+            except Exception:  # noqa: BLE001
+                return None
+
+        def _handle_user_shortfall_api(self, raw_user_id: str, month_param: str) -> None:
+            try:
+                user_id = validate_user_id(raw_user_id)
+                year, month, _first, _last = parse_month_bounds(month_param or None, today=datetime.now(tz).date())
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            profile = registry.get_user(user_id)
+            if profile is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "user not found"})
+                return
+            user_cfg = build_user_config(cfg, profile, registry)
+            store = AttendanceStore(registry.user_log_path(user_id))
+            report = compute_monthly_shortfall(
+                cfg=user_cfg,
+                store=store,
+                ideal_week=profile.ideal_week,
+                year=year,
+                month=month,
+                today=datetime.now(tz).date(),
+            )
+            report["user_id"] = user_id
+            self._send_json(HTTPStatus.OK, report)
+
+        def _handle_user_log_hours_api(self, raw_user_id: str) -> None:
+            try:
+                user_id = validate_user_id(raw_user_id)
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid user_id"})
+                return
+            profile = registry.get_user(user_id)
+            if profile is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "user not found"})
+                return
+            if not self._authorize_user_action(profile):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "invalid or missing enroll code / token"})
+                return
+            try:
+                raw = self._read_body(max_bytes=16 * 1024)
+                payload = json.loads(raw.decode("utf-8")) if raw else {}
+                if not isinstance(payload, dict):
+                    raise ValueError("JSON must be an object.")
+                raw_date = str(payload.get("date") or "").strip()
+                target_date = date.fromisoformat(raw_date) if raw_date else datetime.now(tz).date()
+                raw_hours = payload.get("hours")
+                hours_val = float(raw_hours) if (raw_hours is not None and str(raw_hours).strip() != "") else None
+                start_time = str(payload.get("start_time") or "").strip()
+                end_time = str(payload.get("end_time") or "").strip()
+                excel_mode = str(payload.get("excel_mode") or "auto").strip().lower()
+                note = str(payload.get("note") or "").strip()
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            user_cfg = build_user_config(cfg, profile, registry)
+            store = AttendanceStore(registry.user_log_path(user_id))
+            client = self._try_user_graph_client(user_cfg)
+            try:
+                result = log_manual_work_entry(
+                    cfg=user_cfg,
+                    store=store,
+                    target_date=target_date,
+                    start_time=start_time,
+                    end_time=end_time,
+                    hours=hours_val,
+                    excel_mode=excel_mode,
+                    note=note,
+                    ideal_week=profile.ideal_week,
+                    write_calendar=bool(payload.get("write_calendar", True)),
+                    write_excel=bool(payload.get("write_excel", True)),
+                    dry_run=bool(payload.get("dry_run", False)),
+                    client=client,
+                )
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            result["user_id"] = user_id
+            self._send_json(HTTPStatus.OK, result)
+
+        def _handle_user_topup_api(self, raw_user_id: str) -> None:
+            try:
+                user_id = validate_user_id(raw_user_id)
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid user_id"})
+                return
+            profile = registry.get_user(user_id)
+            if profile is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "user not found"})
+                return
+            if not self._authorize_user_action(profile):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "invalid or missing enroll code / token"})
+                return
+            try:
+                raw = self._read_body(max_bytes=16 * 1024)
+                payload = json.loads(raw.decode("utf-8")) if raw else {}
+                if not isinstance(payload, dict):
+                    raise ValueError("JSON must be an object.")
+                year, month, _first, _last = parse_month_bounds(
+                    str(payload.get("month") or "") or None,
+                    today=datetime.now(tz).date(),
+                )
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            user_cfg = build_user_config(cfg, profile, registry)
+            store = AttendanceStore(registry.user_log_path(user_id))
+            client = self._try_user_graph_client(user_cfg)
+            result = apply_monthly_topup(
+                cfg=user_cfg,
+                store=store,
+                ideal_week=profile.ideal_week,
+                year=year,
+                month=month,
+                today=datetime.now(tz).date(),
+                dry_run=bool(payload.get("dry_run", False)),
+                skip_excel=bool(payload.get("skip_excel", False)),
+                skip_calendar=bool(payload.get("skip_calendar", False)),
+                client=client,
+            )
+            result["user_id"] = user_id
+            self._send_json(HTTPStatus.OK, result)
+
+        def _handle_user_backfill_calendar_api(self, raw_user_id: str) -> None:
+            try:
+                user_id = validate_user_id(raw_user_id)
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid user_id"})
+                return
+            profile = registry.get_user(user_id)
+            if profile is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "user not found"})
+                return
+            if not self._authorize_user_action(profile):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "invalid or missing enroll code / token"})
+                return
+            try:
+                raw = self._read_body(max_bytes=16 * 1024)
+                payload = json.loads(raw.decode("utf-8")) if raw else {}
+                if not isinstance(payload, dict):
+                    raise ValueError("JSON must be an object.")
+                today_d = datetime.now(tz).date()
+                month_raw = str(payload.get("month") or "").strip()
+                if month_raw:
+                    _y, _m, start_d, end_d = parse_month_bounds(month_raw, today=today_d)
+                else:
+                    _y, start_d, end_d = parse_year_bounds(payload.get("year"), today=today_d)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            user_cfg = build_user_config(cfg, profile, registry)
+            client = self._try_user_graph_client(user_cfg)
+            if client is None:
+                self._send_json(
+                    HTTPStatus.PRECONDITION_FAILED,
+                    {"error": "Microsoft 365 není připojen (chybí token cache). Nejprve se přihlaste přes /enroll."},
+                )
+                return
+            try:
+                result = backfill_calendar_from_excel(
+                    client=client,
+                    excel_cfg=user_cfg.excel,
+                    calendar_cfg=user_cfg.calendar,
+                    start_date=start_d,
+                    end_date=end_d,
+                    ideal_week=profile.ideal_week,
+                    default_start_hour=user_cfg.hours.default_start_hour,
+                    update_existing=bool(payload.get("update_existing", False)),
+                    dry_run=bool(payload.get("dry_run", False)),
+                )
+            except GraphApiError as exc:
+                self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, result)
+
+        def _handle_user_dedupe_calendar_api(self, raw_user_id: str) -> None:
+            try:
+                user_id = validate_user_id(raw_user_id)
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid user_id"})
+                return
+            profile = registry.get_user(user_id)
+            if profile is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "user not found"})
+                return
+            if not self._authorize_user_action(profile):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "invalid or missing enroll code / token"})
+                return
+            try:
+                raw = self._read_body(max_bytes=16 * 1024)
+                payload = json.loads(raw.decode("utf-8")) if raw else {}
+                if not isinstance(payload, dict):
+                    raise ValueError("JSON must be an object.")
+                today_d = datetime.now(tz).date()
+                month_raw = str(payload.get("month") or "").strip()
+                if month_raw:
+                    _y, _m, start_d, end_d = parse_month_bounds(month_raw, today=today_d)
+                else:
+                    _y, start_d, end_d = parse_year_bounds(payload.get("year"), today=today_d)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            user_cfg = build_user_config(cfg, profile, registry)
+            client = self._try_user_graph_client(user_cfg)
+            if client is None:
+                self._send_json(
+                    HTTPStatus.PRECONDITION_FAILED,
+                    {"error": "Microsoft 365 není připojen (chybí token cache). Nejprve se přihlaste přes /enroll."},
+                )
+                return
+            try:
+                result = dedupe_calendar_events(
+                    client=client,
+                    start_date=start_d,
+                    end_date=end_d,
+                    calendar_cfg=user_cfg.calendar,
+                    apply=bool(payload.get("apply", False)),
+                )
+            except GraphApiError as exc:
+                self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, result)
+
+        def _handle_nfc_scan(self) -> None:
+            expected_secret = cfg.presence.nfc_secret or cfg.team.enroll_code
+            if not expected_secret:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "error": "NFC endpoint requires NFC_WEBHOOK_SECRET or TEAM_ENROLL_CODE"},
+                )
+                return
+
+            provided = _parse_bearer_token(self.headers.get("Authorization", "")) or self.headers.get("X-NFC-Secret", "").strip()
+            if not provided or not hmac.compare_digest(provided, expected_secret):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "invalid or missing secret"})
+                return
+
+            try:
+                raw = self._read_body(max_bytes=16 * 1024)
+                payload = json.loads(raw.decode("utf-8")) if raw else {}
+                if not isinstance(payload, dict):
+                    raise ValueError("JSON must be an object.")
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid json payload"})
+                return
+
+            tag_id = str(payload.get("tag_id") or payload.get("uid") or "").strip()
+            if not tag_id:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "missing tag_id"})
+                return
+
+            action = str(payload.get("action") or "toggle").strip().lower()
+            reader = str(payload.get("reader") or "nfc").strip()
+            now_local = datetime.now(tz).replace(tzinfo=None)
+            try:
+                result = dispatch_nfc_scan(
+                    registry=registry,
+                    tag_id=tag_id,
+                    now_local=now_local,
+                    action=action,
+                    reader=reader,
+                    debounce_seconds=cfg.presence.nfc_debounce_seconds,
+                )
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+
+            status = HTTPStatus.OK if result.get("ok") else HTTPStatus.NOT_FOUND
+            self._send_json(status, result)
+
+        def _handle_webhook(self, raw_user_id: str, action: str) -> None:
+            try:
+                user_id = validate_user_id(raw_user_id)
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid user_id"})
+                return
+
+            profile = registry.get_user(user_id)
+            if profile is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "user not found"})
+                return
+
+            token = _parse_bearer_token(self.headers.get("Authorization", ""))
+            if not token or not hmac.compare_digest(token, profile.webhook_token):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "invalid or missing bearer token"})
+                return
+
+            payload: dict[str, Any] = {}
+            try:
+                raw = self._read_body(max_bytes=16 * 1024)
+                if raw:
+                    parsed_json = json.loads(raw.decode("utf-8"))
+                    if isinstance(parsed_json, dict):
+                        payload = parsed_json
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid json payload"})
+                return
+
+            now_local = datetime.now(tz).replace(tzinfo=None)
+            ssid = str(payload.get("ssid") or (profile.wifi_ssids[0] if profile.wifi_ssids else (cfg.wifi.ssids[0] if cfg.wifi.ssids else "Work-WiFi"))).strip()
+            store = AttendanceStore(registry.user_log_path(user_id))
+
+            effective_action = action
+            if action == "state":
+                connected = bool(payload.get("connected", False))
+                effective_action = "checkin" if connected else "checkout"
+
+            if effective_action == "checkin":
+                rec = store.record_checkin(now_local, ssid=ssid)
+            else:
+                rec = store.record_checkout(now_local, ssid=ssid)
+
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "user_id": user_id,
+                    "action": effective_action,
+                    "date": now_local.date().isoformat(),
+                    "timestamp": now_local.replace(microsecond=0).isoformat(),
+                    "open_checkin": rec.get("open_checkin"),
+                    "sessions": rec.get("sessions", []),
+                },
+            )
+
+    return ThreadingHTTPServer((bind_host, bind_port), Handler)

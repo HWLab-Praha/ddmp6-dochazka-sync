@@ -1,0 +1,128 @@
+{
+  "description": "Anonymizovaný vzor vstupní tabulky 'Plán pracovní doby' (tzv. ideální týden / ideální víkend) pro DDM P6.",
+  "template_type": "pedagogical",
+  "period": "2026-09",
+  "period_label": "Pracovní doba září 2026",
+  "employee_label": "Zaměstnanec (vzor)",
+  "role_label": "",
+  "fte": 1.0,
+  "weekly_hours_target": 40,
+  "role": "vedouci_oddeleni",
+  "limits": {
+    "pvc_min_weekly_hours": {
+      "vedouci_oddeleni": 6,
+      "ostatni": 8
+    },
+    "priprava_max_weekly_hours": 10,
+    "priprava_max_daily_hours": 4,
+    "sluzba_included_in_dc": true
+  },
+  "lunch_break": {
+    "span": "12:00 - 12:30",
+    "duration_hours": 0.5
+  },
+  "days": {
+    "mon": {
+      "presence_span": "8:00 - 16:30",
+      "planned_hours": 8.0,
+      "lunch": "12:00 - 12:30",
+      "pvc": [],
+      "dc": [
+        { "span": "8:00 - 11:00", "hours": 3.0 },
+        { "span": "13:00 - 16:30", "hours": 3.5 }
+      ],
+      "priprava": [
+        { "span": "11:00 - 13:00", "hours": 2.0 }
+      ],
+      "sluzba": []
+    },
+    "tue": {
+      "presence_span": "8:00 - 19:30",
+      "planned_hours": 8.0,
+      "lunch": "12:00 - 12:30",
+      "pvc": [
+        { "span": "18:00 - 19:30", "activity": "Sportovní kroužek A", "hours": 1.5 }
+      ],
+      "dc": [
+        { "span": "8:00 - 11:00", "hours": 3.0 },
+        { "span": "13:00 - 15:00", "hours": 2.0 }
+      ],
+      "priprava": [
+        { "span": "11:00 - 13:00", "hours": 2.0 }
+      ],
+      "sluzba": []
+    },
+    "wed": {
+      "presence_span": "8:00 - 18:00",
+      "planned_hours": 8.0,
+      "lunch": "12:00 - 12:30",
+      "pvc": [
+        { "span": "16:30 - 18:00", "activity": "Sportovní kroužek B", "hours": 1.5 }
+      ],
+      "dc": [
+        { "span": "8:00 - 11:00", "hours": 3.0 },
+        { "span": "13:00 - 15:00", "hours": 2.0 }
+      ],
+      "priprava": [
+        { "span": "11:00 - 13:00", "hours": 2.0 }
+      ],
+      "sluzba": []
+    },
+    "thu": {
+      "presence_span": "8:00 - 16:30",
+      "planned_hours": 9.5,
+      "lunch": "12:00 - 12:30",
+      "pvc": [
+        { "span": "17:30 - 19:30", "activity": "Sportovní kroužek C", "hours": 2.0 },
+        { "span": "16:00 - 17:00", "activity": "Sportovní kroužek D", "hours": 1.0 }
+      ],
+      "dc": [
+        { "span": "8:00 - 11:00", "hours": 3.0 },
+        { "span": "13:00 - 15:00", "hours": 2.0 }
+      ],
+      "priprava": [
+        { "span": "11:00 - 13:00", "hours": 2.0 }
+      ],
+      "sluzba": []
+    },
+    "fri": {
+      "presence_span": "8:00 - 14:30",
+      "planned_hours": 6.5,
+      "lunch": "12:00 - 12:30",
+      "pvc": [],
+      "dc": [
+        { "span": "8:00 - 11:00", "hours": 3.0 },
+        { "span": "13:00 - 14:30", "hours": 1.5 }
+      ],
+      "priprava": [
+        { "span": "11:00 - 13:00", "hours": 2.0 }
+      ],
+      "sluzba": []
+    },
+    "sat": {
+      "presence_span": "",
+      "planned_hours": 0.0,
+      "lunch": "",
+      "pvc": [],
+      "dc": [],
+      "priprava": [],
+      "sluzba": []
+    },
+    "sun": {
+      "presence_span": "",
+      "planned_hours": 0.0,
+      "lunch": "",
+      "pvc": [],
+      "dc": [],
+      "priprava": [],
+      "sluzba": []
+    }
+  },
+  "totals": {
+    "pvc": 6.0,
+    "dc": 26.0,
+    "priprava": 10.0,
+    "total_net_hours": 40.0
+  },
+  "notes": "Všechna oranžová pole v originální tabulce se počítají vzorcem – nepište do nich. Služba je započítaná do DČ, v tabulce slouží jen jako orientační údaj."
+}

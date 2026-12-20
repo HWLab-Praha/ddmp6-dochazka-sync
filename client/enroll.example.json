@@ -1,0 +1,14 @@
+{
+  "enroll_code": "",
+  "user_id": "jan_novak",
+  "display_name": "Jan Novák",
+  "email": "",
+  "worksheet_name": "Novak",
+  "source": "home_assistant",
+  "ha_entity_id": "sensor.telefon_wifi_connection",
+  "ha_active_states": ["home", "on"],
+  "wifi_ssids": ["work-wifi"],
+  "auth_mode": "shared",
+  "bonus_hours": 3,
+  "max_hours_per_day": 12
+}

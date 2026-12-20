@@ -1,0 +1,33 @@
+{
+  "org_name": "DDM P6",
+  "portal_url": "https://dochazka.example.local",
+  "cert_url": "http://cert.example.local",
+  "wiki_url": "https://wiki.example.local",
+  "wiki_name": "Interní Wiki / BookStack",
+  "local_network_label": "Lokální síť",
+  "local_wifi_name": "Work-WiFi",
+  "vpn": {
+    "enabled": true,
+    "protocol": "WireGuard",
+    "title": "Připojení z domova přes VPN (WireGuard)",
+    "summary": "WireGuard VPN umožní z domova nebo z cest bezpečně otevřít docházku i interní služby. Běžný internet přes VPN nejde (split-tunnel).",
+    "contact": "Požádej správce sítě o osobní .conf soubor (pro PC) nebo QR kód (pro mobil).",
+    "wiki_url": "https://wiki.example.local/books/interni/page/vpn-wireguard",
+    "download_url": "https://www.wireguard.com/install/",
+    "split_tunnel": true,
+    "local_wifi_note": "Na pracovní Wi-Fi v kanceláři VPN raději vypni (Deactivate).",
+    "steps_windows": [
+      "Stáhni a nainstaluj WireGuard z https://www.wireguard.com/install/.",
+      "Klikni na Import tunnel(s) from file a vyber svůj .conf soubor.",
+      "Pro připojení klikni na Activate, po práci na Deactivate."
+    ],
+    "steps_linux": [
+      "Otevři Nastavení → Síť → + → Importovat uložené nastavení VPN a vyber .conf soubor.",
+      "V záložce Obecné vypni volbu Automaticky se připojit a ulož změny."
+    ],
+    "steps_mobile": [
+      "Nainstaluj aplikaci WireGuard z Google Play / App Store.",
+      "Klepni na + → Naskenovat z QR kódu a zapni přepínač."
+    ]
+  }
+}

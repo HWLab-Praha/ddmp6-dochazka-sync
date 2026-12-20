@@ -1,0 +1,69 @@
+{
+  "config": {
+    "source": "home_assistant",
+    "auth": {
+      "tenant_id": "<YOUR_TENANT_ID>",
+      "client_id": "<YOUR_CLIENT_ID>"
+    },
+    "home_assistant": {
+      "url": "http://127.0.0.1:8123",
+      "verify_ssl": true
+    },
+    "wifi": {
+      "ssids": ["work-wifi"]
+    },
+    "excel": {
+      "sharepoint_url": "https://<your-org>.sharepoint.com/:x:/s/<site>/<share-token>",
+      "worksheet_name": "Prijmeni",
+      "date_col": "A",
+      "hours_col": ""
+    },
+    "calendar": {
+      "enabled": true,
+      "subject": "Práce",
+      "location": "Kancelář"
+    }
+  },
+  "env": {
+    "HA_URL": "http://127.0.0.1:8123",
+    "HA_TOKEN": "<LONG_LIVED_HA_TOKEN>",
+    "TEAM_ENROLL_CODE": "<RANDOM_HEX_SECRET>",
+    "WEB_LOGIN_REQUIRED": true,
+    "WEB_SESSION_SECRET": "<RANDOM_SESSION_SECRET>",
+    "ALLOWED_SOURCES": "home_assistant,ha_tracker",
+    "SHARED_AUTH_USER_ID": "spravce",
+    "SHARED_AUTH_LABEL": "správci",
+    "LAN_PRESENCE_ENABLED": false,
+    "MQTT_HOST": "",
+    "WEB_PORT": 8080
+  },
+  "site": {
+    "org_name": "DDM P6",
+    "portal_url": "https://dochazka.example.local",
+    "cert_url": "http://cert.example.local",
+    "wiki_url": "https://wiki.example.local",
+    "wiki_name": "Interní Wiki / BookStack",
+    "local_network_label": "Lokální síť",
+    "local_wifi_name": "Work-WiFi",
+    "vpn": {
+      "enabled": true,
+      "protocol": "WireGuard",
+      "title": "Připojení z domova přes VPN (WireGuard)",
+      "summary": "WireGuard VPN umožní z domova bezpečně otevřít docházku i interní služby (split-tunnel).",
+      "contact": "Požádej správce sítě o osobní .conf soubor nebo QR kód.",
+      "wiki_url": "https://wiki.example.local/books/interni/page/vpn-wireguard",
+      "download_url": "https://www.wireguard.com/install/",
+      "split_tunnel": true
+    }
+  },
+  "users": [
+    {
+      "user_id": "jan_novak",
+      "display_name": "Jan Novák",
+      "worksheet_name": "Novak",
+      "source": "home_assistant",
+      "ha_entity_id": "sensor.telefon_wifi_connection",
+      "auth_mode": "shared"
+    }
+  ]
+}

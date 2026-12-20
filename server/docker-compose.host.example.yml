@@ -1,0 +1,11 @@
+# Zkopírujte jako docker-compose.override.yml pokud na stejném serveru běží
+# Home Assistant (host), Mosquitto MQTT (127.0.0.1:1883) nebo chcete číst
+# /proc/net/arp přímo z LAN síťového rozhraní hostitele.
+services:
+  dochazka-sync:
+    network_mode: host
+    ports: !reset []
+    extra_hosts: !reset []
+    environment:
+      WEB_HOST: ${WEB_HOST:-127.0.0.1}
+      WEB_PORT: ${WEB_PORT:-8080}

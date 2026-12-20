@@ -1,0 +1,97 @@
+{
+  "source": "home_assistant",
+  "auth": {
+    "tenant_id": "<YOUR_TENANT_ID>",
+    "client_id": "<YOUR_CLIENT_ID>",
+    "token_cache_path": "data/msal_token_cache.bin",
+    "scopes": [
+      "User.Read",
+      "Files.ReadWrite.All",
+      "Calendars.ReadWrite"
+    ]
+  },
+  "home_assistant": {
+    "url": "http://homeassistant.local:8123",
+    "token": "",
+    "entity_id": "",
+    "verify_ssl": true,
+    "max_dropout_minutes": 5
+  },
+  "scheduler": {
+    "sync_time": "22:00",
+    "retry_minutes": 15,
+    "timezone": "Europe/Prague"
+  },
+  "wifi": {
+    "ssids": [
+      "work-wifi"
+    ],
+    "match_mode": "substring",
+    "poll_interval_minutes": 1,
+    "gap_split_minutes": 10
+  },
+  "hours": {
+    "bonus_hours": 3,
+    "max_hours_per_day": 12,
+    "min_wifi_minutes": 15,
+    "rounding_mode": "round",
+    "default_start_hour": 8,
+    "round_start_minutes": 15,
+    "skip_weekends_and_holidays": true,
+    "bonus_on_non_working_days": true
+  },
+  "excel": {
+    "sharepoint_url": "https://<your-org>.sharepoint.com/:x:/s/<site>/<share-token>",
+    "worksheet_name": "Prijmeni",
+    "date_col": "A",
+    "hours_col": "",
+    "start_col": "",
+    "end_col": "",
+    "note_col": "",
+    "protect_formulas": true,
+    "time_format": "%H:%M"
+  },
+  "calendar": {
+    "enabled": true,
+    "subject": "Práce",
+    "timezone": "Europe/Prague",
+    "show_as": "busy",
+    "location": "Kancelář"
+  },
+  "storage": {
+    "log_path": "data/attendance_log.json"
+  },
+  "team": {
+    "users_dir": "data/users",
+    "enroll_code": "",
+    "web_host": "0.0.0.0",
+    "web_port": 8080,
+    "shared_auth_user_id": "",
+    "shared_auth_label": "správci",
+    "allowed_sources": [],
+    "login_required": false,
+    "session_secret": ""
+  },
+  "presence": {
+    "lan_enabled": true,
+    "lan_interface": "",
+    "lan_probe_cidr": "",
+    "lan_poll_interval_seconds": 60,
+    "dhcp_leases_paths": [
+      "/etc/pihole/dhcp.leases",
+      "/var/lib/misc/dnsmasq.leases",
+      "/var/lib/dhcp/dhcpd.leases"
+    ],
+    "nfc_secret": "",
+    "nfc_debounce_seconds": 30,
+    "mqtt_host": "",
+    "mqtt_port": 1883,
+    "mqtt_username": "",
+    "mqtt_password": "",
+    "mqtt_topic_prefix": "dochazka",
+    "ha_active_states": [
+      "home",
+      "on"
+    ]
+  }
+}

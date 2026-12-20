@@ -1,0 +1,43 @@
+services:
+  dochazka-sync:
+    build: ./server
+    container_name: dochazka-sync
+    restart: unless-stopped
+    ports:
+      - "${WEB_PORT:-8080}:8080"
+    environment:
+      TZ: ${TZ:-Europe/Prague}
+      DOCHAZKA_SOURCE: ${DOCHAZKA_SOURCE:-home_assistant}
+      HA_URL: ${HA_URL:-}
+      HA_TOKEN: ${HA_TOKEN:-}
+      HA_ENTITY_ID: ${HA_ENTITY_ID:-}
+      HA_VERIFY_SSL: ${HA_VERIFY_SSL:-true}
+      AZURE_CLIENT_ID: ${AZURE_CLIENT_ID:-}
+      AZURE_TENANT_ID: ${AZURE_TENANT_ID:-}
+      SYNC_TIME: ${SYNC_TIME:-22:00}
+      TEAM_ENROLL_CODE: ${TEAM_ENROLL_CODE:-}
+      SHARED_AUTH_USER_ID: ${SHARED_AUTH_USER_ID:-}
+      SHARED_AUTH_LABEL: ${SHARED_AUTH_LABEL:-správci}
+      ALLOWED_SOURCES: ${ALLOWED_SOURCES:-}
+      WEB_LOGIN_REQUIRED: ${WEB_LOGIN_REQUIRED:-false}
+      WEB_SESSION_SECRET: ${WEB_SESSION_SECRET:-}
+      SITE_CONFIG_PATH: ${SITE_CONFIG_PATH:-}
+      LAN_PRESENCE_ENABLED: ${LAN_PRESENCE_ENABLED:-true}
+      LAN_INTERFACE: ${LAN_INTERFACE:-}
+      LAN_PROBE_CIDR: ${LAN_PROBE_CIDR:-}
+      LAN_POLL_INTERVAL_SECONDS: ${LAN_POLL_INTERVAL_SECONDS:-60}
+      DHCP_LEASES_PATH: ${DHCP_LEASES_PATH:-}
+      NFC_WEBHOOK_SECRET: ${NFC_WEBHOOK_SECRET:-}
+      NFC_DEBOUNCE_SECONDS: ${NFC_DEBOUNCE_SECONDS:-30}
+      MQTT_HOST: ${MQTT_HOST:-}
+      MQTT_PORT: ${MQTT_PORT:-1883}
+      MQTT_USERNAME: ${MQTT_USERNAME:-}
+      MQTT_PASSWORD: ${MQTT_PASSWORD:-}
+      MQTT_TOPIC_PREFIX: ${MQTT_TOPIC_PREFIX:-dochazka}
+      WEB_HOST: 0.0.0.0
+      WEB_PORT: 8080
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./config.json:/app/config.json:ro
+      - ./data:/app/data
