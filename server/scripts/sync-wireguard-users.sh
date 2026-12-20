@@ -38,10 +38,15 @@ PY
 )"
 
 TMP_OUT="$(mktemp "${OUT_FILE}.tmp.XXXXXX")"
-trap 'rm -f "$TMP_OUT"' EXIT
-chmod 600 "$TMP_OUT"
+TMP_ERR="$(mktemp "${OUT_FILE}.err.XXXXXX")"
+trap 'rm -f "$TMP_OUT" "$TMP_ERR"' EXIT
+chmod 600 "$TMP_OUT" "$TMP_ERR"
 
-SUMMARY="$(umask 077 && docker exec -i -e "USERS_JSON=$USERS_JSON" -e "TUNNEL_NAME=$TUNNEL_NAME" "$WG_CONTAINER" node <<'JS' > "$TMP_OUT"
+# Extract JS script cleanly and write JSON directly to TMP_OUT (no command-sub buffering)
+TMP_JS="$(mktemp /tmp/wg-sync-XXXXXX.js)"
+trap 'rm -f "$TMP_OUT" "$TMP_ERR" "$TMP_JS"' EXIT
+cat > "$TMP_JS" <<'JS'
+const fs = require('fs');
 const WireGuard = require('/app/services/WireGuard');
 
 function norm(s) {
@@ -88,23 +93,28 @@ function norm(s) {
     });
   }
 
-  process.stdout.write(JSON.stringify({ profiles }, null, 2) + '\n');
+  fs.writeFileSync(1, JSON.stringify({ profiles }, null, 2) + '\n');
   process.stderr.write(`SYNC_SUMMARY matched=${matched} created=${created} total=${profiles.length}\n`);
 })().catch((err) => {
   process.stderr.write(`WG_SYNC_ERROR: ${err && err.message ? err.message : String(err)}\n`);
   process.exit(1);
 });
 JS
-)" 2>&1 || true
 
-# Check if output file has valid JSON (above redirect puts node stderr in SUMMARY)
+docker exec -i -e "USERS_JSON=$USERS_JSON" -e "TUNNEL_NAME=$TUNNEL_NAME" "$WG_CONTAINER" node < "$TMP_JS" > "$TMP_OUT" 2> "$TMP_ERR" || {
+  echo "CHYBA synchronizace wg-easy:" >&2
+  cat "$TMP_ERR" >&2
+  exit 1
+}
+
 if ! python3 - "$TMP_OUT" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 assert isinstance(d, dict) and isinstance(d.get("profiles"), list)
 PY
 then
-  echo "CHYBA synchronizace wg-easy: $SUMMARY" >&2
+  echo "CHYBA: Neplatný JSON výstup z wg-easy." >&2
+  cat "$TMP_ERR" >&2
   exit 1
 fi
 
@@ -113,6 +123,7 @@ chmod 600 "$TMP_OUT"
 mv "$TMP_OUT" "$OUT_FILE"
 chmod 600 "$OUT_FILE"
 
+SUMMARY="$(cat "$TMP_ERR")"
 echo "$SUMMARY" | grep -E '^SYNC_SUMMARY ' || echo "SYNC_SUMMARY ok"
 
 if echo "$SUMMARY" | grep -qE 'created=[1-9]'; then
