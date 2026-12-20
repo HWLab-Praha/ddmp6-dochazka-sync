@@ -37,7 +37,9 @@ from .tracker import (
     AttendanceStore,
     DailyExcelAllocation,
     allocate_excel_day,
+    clean_hours_number,
     get_session_tuples,
+    round_hours_step,
     total_connected_minutes,
 )
 
@@ -657,13 +659,14 @@ def _local_day_hours(cfg: AppConfig, record: dict[str, Any], target_date: date) 
     alloc = allocate_excel_day(
         target_date=target_date,
         connected_minutes=connected_min,
-        carryover_in=0,
+        carryover_in=0.0,
         bonus_hours=cfg.hours.bonus_hours,
         max_hours_per_day=cfg.hours.max_hours_per_day,
         min_wifi_minutes=cfg.hours.min_wifi_minutes,
         rounding_mode=cfg.hours.rounding_mode,
         skip_weekends_and_holidays=cfg.hours.skip_weekends_and_holidays,
         bonus_on_non_working_days=cfg.hours.bonus_on_non_working_days,
+        rounding_step=cfg.hours.rounding_step,
     )
     return float(alloc.excel_hours)
 
@@ -708,17 +711,24 @@ def compute_monthly_shortfall(
             actual_h = max(local_h, float(excel_map.get(day, 0.0)))
             actual_to_date += actual_h
 
-            target_whole = min(int(cfg.hours.max_hours_per_day), int(math.ceil(planned))) if planned > 0 else 0
-            if target_whole > 0 and actual_h + 1e-6 < target_whole:
-                delta = round(target_whole - actual_h, 2)
-                s_dt, e_dt = _clamp_window(day, start_h, start_m, float(target_whole))
+            target_stepped = (
+                min(
+                    float(cfg.hours.max_hours_per_day),
+                    round_hours_step(planned, step=cfg.hours.rounding_step, mode="ceil"),
+                )
+                if planned > 0
+                else 0.0
+            )
+            if target_stepped > 0 and actual_h + 1e-6 < target_stepped:
+                delta = round(target_stepped - actual_h, 2)
+                s_dt, e_dt = _clamp_window(day, start_h, start_m, float(target_stepped))
                 deficient_days.append(
                     {
                         "date": day.isoformat(),
                         "weekday_cz": _WEEKDAY_CZ[day.weekday()],
                         "planned_hours": round(planned, 2),
                         "actual_hours": round(actual_h, 2),
-                        "topup_to_hours": target_whole,
+                        "topup_to_hours": clean_hours_number(target_stepped),
                         "delta_hours": delta,
                         "presence_span": span or f"{s_dt.strftime('%H:%M')}-{e_dt.strftime('%H:%M')}",
                         "start_iso": s_dt.isoformat(),
@@ -824,7 +834,7 @@ def apply_monthly_topup(
 
     for item in report["deficient_days"]:
         d = date.fromisoformat(item["date"])
-        target_hours = int(item["topup_to_hours"])
+        target_hours = clean_hours_number(float(item["topup_to_hours"]))
         s_dt = datetime.fromisoformat(item["start_iso"])
         e_dt = datetime.fromisoformat(item["end_iso"])
         delta = float(item["delta_hours"])
@@ -844,10 +854,10 @@ def apply_monthly_topup(
                 is_working_day=is_cz_working_day(d),
                 holiday_name=cz_holiday_name(d),
                 physical_minutes=(e_dt - s_dt).total_seconds() / 60.0,
-                earned_hours=target_hours,
-                carryover_in=0,
-                excel_hours=target_hours,
-                carryover_out=0,
+                earned_hours=float(target_hours),
+                carryover_in=0.0,
+                excel_hours=float(target_hours),
+                carryover_out=0.0,
             )
             store.save_ledger(d, alloc)
 
@@ -1005,7 +1015,14 @@ def log_manual_work_entry(
 
     applied_bonus = 0.0
     if mode == "exact":
-        earned_exact = min(int(cfg.hours.max_hours_per_day), max(1, int(round(physical_minutes / 60.0))))
+        step = 0.5 if float(cfg.hours.rounding_step) <= 0.5 else 1.0
+        earned_exact = round(
+            min(
+                float(cfg.hours.max_hours_per_day),
+                max(step, round_hours_step(physical_minutes / 60.0, step=step, mode=cfg.hours.rounding_mode)),
+            ),
+            2,
+        )
         if cfg.hours.skip_weekends_and_holidays and not working:
             allocation = DailyExcelAllocation(
                 target_date=target_date,
@@ -1014,12 +1031,12 @@ def log_manual_work_entry(
                 physical_minutes=physical_minutes,
                 earned_hours=earned_exact,
                 carryover_in=carryover_in,
-                excel_hours=0,
-                carryover_out=carryover_in + earned_exact,
+                excel_hours=0.0,
+                carryover_out=round(carryover_in + earned_exact, 2),
             )
         else:
-            available = carryover_in + earned_exact
-            excel_h = min(int(cfg.hours.max_hours_per_day), available)
+            available = round(carryover_in + earned_exact, 2)
+            excel_h = round(min(float(cfg.hours.max_hours_per_day), available), 2)
             allocation = DailyExcelAllocation(
                 target_date=target_date,
                 is_working_day=working,
@@ -1028,7 +1045,7 @@ def log_manual_work_entry(
                 earned_hours=earned_exact,
                 carryover_in=carryover_in,
                 excel_hours=excel_h,
-                carryover_out=available - excel_h,
+                carryover_out=round(max(0.0, available - excel_h), 2),
             )
     else:
         effective_bonus_cfg = cfg.hours.bonus_hours if bonus_override_val is None else bonus_override_val
@@ -1043,6 +1060,7 @@ def log_manual_work_entry(
             rounding_mode=cfg.hours.rounding_mode,
             skip_weekends_and_holidays=cfg.hours.skip_weekends_and_holidays,
             bonus_on_non_working_days=cfg.hours.bonus_on_non_working_days,
+            rounding_step=cfg.hours.rounding_step,
         )
 
     clean_note = note.strip()
@@ -1119,7 +1137,7 @@ def log_manual_work_entry(
                         else:
                             note_parts.append(f"přípočet +{applied_bonus:g} h")
                     if allocation.carryover_out > 0:
-                        note_parts.append(f"přenos {allocation.carryover_out} h")
+                        note_parts.append(f"přenos {clean_hours_number(allocation.carryover_out):g} h")
                     client.update_attendance_row(
                         drive_id=file_info["drive_id"],
                         item_id=file_info["item_id"],
@@ -1127,7 +1145,7 @@ def log_manual_work_entry(
                         row_num=excel_row,
                         start_dt=start_dt,
                         end_dt=end_dt,
-                        total_hours=int(allocation.excel_hours),
+                        total_hours=clean_hours_number(allocation.excel_hours),
                         excel_cfg=cfg.excel,
                         note_text=", ".join(note_parts),
                         dry_run=dry_run,
@@ -1140,7 +1158,7 @@ def log_manual_work_entry(
     if not dry_run and (excel_row is not None or calendar_event_id is not None):
         store.update_last_sync(
             target_date=target_date,
-            hours=int(allocation.excel_hours),
+            hours=clean_hours_number(allocation.excel_hours),
             excel_row=excel_row,
             calendar_event_id=calendar_event_id,
         )
@@ -1155,9 +1173,9 @@ def log_manual_work_entry(
         "physical_hours": round(physical_minutes / 60.0, 2),
         "excel_mode": mode,
         "bonus_hours_applied": round(applied_bonus, 2),
-        "excel_hours": int(allocation.excel_hours),
-        "carryover_in": int(allocation.carryover_in),
-        "carryover_out": int(allocation.carryover_out),
+        "excel_hours": clean_hours_number(allocation.excel_hours),
+        "carryover_in": clean_hours_number(allocation.carryover_in),
+        "carryover_out": clean_hours_number(allocation.carryover_out),
         "calendar_status": calendar_status,
         "excel_status": excel_status,
         "excel_row": excel_row,

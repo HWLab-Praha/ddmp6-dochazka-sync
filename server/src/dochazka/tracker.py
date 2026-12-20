@@ -12,16 +12,34 @@ from .holidays_cz import holiday_name as cz_holiday_name
 from .holidays_cz import is_working_day as is_cz_working_day
 
 
+def clean_hours_number(value: float) -> int | float:
+    r = round(float(value), 2)
+    return int(round(r)) if abs(r - round(r)) < 1e-9 else r
+
+
+def round_hours_step(raw: float, step: float = 0.5, mode: str = "round") -> float:
+    s = 0.5 if float(step) <= 0.5 else 1.0
+    scaled = float(raw) / s
+    m = mode.strip().lower()
+    if m == "ceil":
+        q = math.ceil(scaled - 1e-9)
+    elif m == "floor":
+        q = math.floor(scaled + 1e-9)
+    else:
+        q = math.floor(scaled + 0.5 + 1e-9)
+    return round(max(0.0, q * s), 2)
+
+
 @dataclass(frozen=True)
 class DailyExcelAllocation:
     target_date: date
     is_working_day: bool
     holiday_name: str | None
     physical_minutes: float
-    earned_hours: int
-    carryover_in: int
-    excel_hours: int
-    carryover_out: int
+    earned_hours: float
+    carryover_in: float
+    excel_hours: float
+    carryover_out: float
 
 
 def _default_day_record(target_date: date) -> dict[str, Any]:
@@ -187,10 +205,10 @@ class AttendanceStore:
         self.save(data)
         return record
 
-    def get_carryover_in(self, target_date: date) -> int:
+    def get_carryover_in(self, target_date: date) -> float:
         data = self.load()
         latest_date: date | None = None
-        latest_out = 0
+        latest_out = 0.0
         for key, record in data.items():
             if not isinstance(record, dict):
                 continue
@@ -205,8 +223,8 @@ class AttendanceStore:
                 continue
             if latest_date is None or rec_date > latest_date:
                 latest_date = rec_date
-                latest_out = int(ledger["carryover_out"])
-        return max(0, latest_out)
+                latest_out = float(ledger["carryover_out"])
+        return max(0.0, round(latest_out, 2))
 
     def get_latest_ledger_date_before(self, target_date: date) -> date | None:
         data = self.load()
@@ -235,10 +253,10 @@ class AttendanceStore:
             record = _default_day_record(target_date)
 
         record["ledger"] = {
-            "carryover_in": int(allocation.carryover_in),
-            "earned_hours": int(allocation.earned_hours),
-            "excel_hours": int(allocation.excel_hours),
-            "carryover_out": int(allocation.carryover_out),
+            "carryover_in": clean_hours_number(allocation.carryover_in),
+            "earned_hours": clean_hours_number(allocation.earned_hours),
+            "excel_hours": clean_hours_number(allocation.excel_hours),
+            "carryover_out": clean_hours_number(allocation.carryover_out),
             "is_working_day": bool(allocation.is_working_day),
             "holiday_name": allocation.holiday_name,
         }
@@ -349,7 +367,7 @@ class AttendanceStore:
     def update_last_sync(
         self,
         target_date: date,
-        hours: int,
+        hours: float | int,
         excel_row: int | None = None,
         calendar_event_id: str | None = None,
     ) -> dict[str, Any]:
@@ -362,7 +380,7 @@ class AttendanceStore:
         prev_sync = record.get("last_sync") if isinstance(record.get("last_sync"), dict) else {}
         record["last_sync"] = {
             "synced_at": _format_iso(datetime.now()),
-            "hours": hours,
+            "hours": clean_hours_number(hours),
             "excel_row": excel_row if excel_row is not None else prev_sync.get("excel_row"),
             "calendar_event_id": (
                 calendar_event_id if calendar_event_id is not None else prev_sync.get("calendar_event_id")
@@ -450,34 +468,30 @@ def compute_earned_hours(
     min_wifi_minutes: int = 15,
     rounding_mode: str = "round",
     bonus_on_non_working_days: bool = True,
-) -> int:
+    rounding_step: float = 0.5,
+) -> float:
     if connected_minutes < min_wifi_minutes or connected_minutes <= 0:
-        return 0
+        return 0.0
 
+    step = 0.5 if float(rounding_step) <= 0.5 else 1.0
     working = is_cz_working_day(target_date)
     effective_bonus = bonus_hours if (working or bonus_on_non_working_days) else 0.0
     raw = connected_minutes / 60.0 + effective_bonus
-    mode = rounding_mode.strip().lower()
-    if mode == "ceil":
-        rounded = math.ceil(raw)
-    elif mode == "floor":
-        rounded = math.floor(raw)
-    else:
-        rounded = math.floor(raw + 0.5)
-
-    return max(1, int(rounded))
+    rounded = round_hours_step(raw, step=step, mode=rounding_mode)
+    return round(max(step, rounded), 2)
 
 
 def allocate_excel_day(
     target_date: date,
     connected_minutes: float,
-    carryover_in: int = 0,
+    carryover_in: float = 0.0,
     bonus_hours: float = 3.0,
     max_hours_per_day: int = 12,
     min_wifi_minutes: int = 15,
     rounding_mode: str = "round",
     skip_weekends_and_holidays: bool = True,
     bonus_on_non_working_days: bool = True,
+    rounding_step: float = 0.5,
 ) -> DailyExcelAllocation:
     h_name = cz_holiday_name(target_date)
     working = True if not skip_weekends_and_holidays else is_cz_working_day(target_date)
@@ -488,8 +502,9 @@ def allocate_excel_day(
         min_wifi_minutes=min_wifi_minutes,
         rounding_mode=rounding_mode,
         bonus_on_non_working_days=bonus_on_non_working_days,
+        rounding_step=rounding_step,
     )
-    safe_carry_in = max(0, int(carryover_in))
+    safe_carry_in = max(0.0, round(float(carryover_in), 2))
     if not working:
         return DailyExcelAllocation(
             target_date=target_date,
@@ -498,13 +513,13 @@ def allocate_excel_day(
             physical_minutes=connected_minutes,
             earned_hours=earned,
             carryover_in=safe_carry_in,
-            excel_hours=0,
-            carryover_out=safe_carry_in + earned,
+            excel_hours=0.0,
+            carryover_out=round(safe_carry_in + earned, 2),
         )
 
-    available = safe_carry_in + earned
-    excel_hours = min(int(max_hours_per_day), available)
-    carryover_out = available - excel_hours
+    available = round(safe_carry_in + earned, 2)
+    excel_hours = round(min(float(max_hours_per_day), available), 2)
+    carryover_out = round(max(0.0, available - excel_hours), 2)
     return DailyExcelAllocation(
         target_date=target_date,
         is_working_day=True,
@@ -523,27 +538,21 @@ def compute_billable_hours(
     max_hours: int = 12,
     min_wifi_minutes: int = 15,
     rounding_mode: str = "round",
-) -> int:
+    rounding_step: float = 1.0,
+) -> int | float:
     if connected_minutes < min_wifi_minutes or connected_minutes <= 0:
         return 0
 
+    step = 0.5 if float(rounding_step) <= 0.5 else 1.0
     raw = connected_minutes / 60.0 + bonus_hours
-    mode = rounding_mode.strip().lower()
-    if mode == "ceil":
-        rounded = math.ceil(raw)
-    elif mode == "floor":
-        rounded = math.floor(raw)
-    else:
-        # Half-up rounding (e.g. 5.5 -> 6)
-        rounded = math.floor(raw + 0.5)
-
-    return min(int(max_hours), max(1, int(rounded)))
+    rounded = round_hours_step(raw, step=step, mode=rounding_mode)
+    return clean_hours_number(min(float(max_hours), max(step, rounded)))
 
 
 def compute_event_window(
     target_date: date,
     first_seen: datetime | None,
-    total_hours: int,
+    total_hours: float | int,
     default_start_hour: int = 8,
     round_start_minutes: int = 15,
 ) -> tuple[datetime, datetime]:

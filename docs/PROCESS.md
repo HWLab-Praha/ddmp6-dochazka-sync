@@ -135,10 +135,11 @@ Oba formáty se normalizují do stejného výstupního JSON schématu (v poli `t
 ### 4.3 Výstup B: SharePoint Excel výkaz práce
 1. **Výpočet vydělaných hodin za den:**
    - Pokud `connected_minutes < min_wifi_minutes` → `earned_hours = 0`.
-   - Jinak: `earned_hours = round_whole_hours(connected_minutes / 60 + bonus_hours)`, kde výchozí `bonus_hours = 3` (režim zaokrouhlení: `round` půl nahoru, případně `ceil`/`floor`).
+   - Jinak: `earned_hours = round_hours(connected_minutes / 60 + bonus_hours, step=rounding_step)`, kde výchozí `bonus_hours = 3`, `rounding_step = 0.5` (zaokrouhlení na půl hodiny, případně `1.0` pro celé hodiny) a `rounding_mode = "round"` (půl nahoru, případně `ceil`/`floor`).
    - Přípočet („bonus“ — práce z domova, dojíždění, práce mimo pracoviště, vlastní položka nebo `0 h` pro vypnutí) je **plně nastavitelný** globálně (`hours.bonus_hours` / `hours.bonus_items` v `config.json`), individuálně na profilu uživatele (`/enroll/<user_id>`, `GET/POST /api/users/<user_id>/settings`, CLI `dochazka.py users set-hours <user_id>`) i jednorázově u ručního zápisu (`bonus_hours` v `POST /api/users/<user_id>/log-hours`).
    - Pokud je vyplněn rozpis `bonus_items` (např. `[{"label":"Práce z domova","hours":2},{"label":"Dojíždění","hours":1}]`), celkový `bonus_hours` se automaticky počítá jako jejich součet a propíše se i do poznámky v Excelu.
    - Nastavením `bonus_on_non_working_days: false` lze vypnout bonus pro víkendy a svátky (výchozí je `true`).
+   - **Stejné příjmení v týmu:** portál automaticky detekuje duplicitní příjmení (navrhne `user_id` ve tvaru `jmeno_prijmeni`, necrossuje e-maily ani křestní jména), při více možných záložkách v Excelu vyžaduje výslovný výběr ve Správě účtů (`/accounts`) a na `/enroll` blokuje uložení duplicitního listu (`worksheet_name`).
 2. **Kalendář pracovních dnů ČR (`server/src/dochazka/holidays_cz.py`):**
    - Za nepracovní dny se považují **soboty, neděle** a všech **13 státních svátků ČR**:
      - `1. 1.`, **Velký pátek**, **Velikonoční pondělí** (výpočet podle gregoriánského algoritmu Meeus/Jones/Butcher), `1. 5.`, `8. 5.`, `5. 7.`, `6. 7.`, `28. 9.`, `28. 10.`, `17. 11.`, `24. 12.`, `25. 12.`, `26. 12.`

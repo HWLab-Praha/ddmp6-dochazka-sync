@@ -386,9 +386,15 @@ def _page_shell(
     show_nav: bool = True,
     brand_name: str = "Infranet",
     active_nav: str = "",
+    logo_url: str = "",
 ) -> bytes:
     esc_title = html.escape(title)
     esc_brand = html.escape(brand_name or "Infranet")
+    logo_html = (
+        f"<span class='brand-logo-wrap'><img class='brand-logo' src='{html.escape(logo_url)}' alt='HWLab'></span>"
+        if logo_url
+        else ""
+    )
     nav_html = ""
     if show_nav:
         def _nav_link(href: str, label: str, key: str) -> str:
@@ -407,18 +413,18 @@ def _page_shell(
             user_box = (
                 f"<span style='margin-left:auto;display:flex;gap:0.75rem;align-items:center'>"
                 f"<small class='muted'>{uname}</small>"
-                f"<form method='post' action='/logout' style='margin:0'><button class='btn secondary' type='submit' style='padding:0.25rem 0.6rem;font-size:0.85rem'>Odhlásit</button></form>"
+                f"<form method='post' action='/logout' style='margin:0'><button class='btn secondary sm' type='submit'>Odhlásit</button></form>"
                 f"</span>"
             )
         else:
             user_box = (
                 "<span style='margin-left:auto'>"
-                "<a class='btn secondary' href='/login' style='padding:0.25rem 0.65rem;font-size:0.85rem'>Přihlásit se</a>"
+                "<a class='btn secondary sm' href='/login'>Přihlásit se</a>"
                 "</span>"
             )
         nav_html = (
             "<nav>"
-            f"<strong class='brand'>{esc_brand}</strong>"
+            f"<a class='brand' href='/'>{logo_html}<span class='brand-title'>{esc_brand}</span></a>"
             + _nav_link("/", "Docházka", "dashboard")
             + _nav_link("/enroll", "Registrace", "enroll")
             + _nav_link("/cert", "Certifikát &amp; síť", "cert")
@@ -426,47 +432,165 @@ def _page_shell(
             + user_box
             + "</nav>"
         )
+    filament_bg = (
+        "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180' viewBox='0 0 180 180'%3E"
+        "%3Cg transform='rotate(-30 90 90)' fill='none' stroke='%23EE4037' stroke-opacity='0.06' stroke-width='6' stroke-linecap='round' stroke-linejoin='round'%3E"
+        "%3Cpath d='M10 30 H140 A10 10 0 0 1 140 50 H40 A10 10 0 0 0 40 70 H140 A10 10 0 0 1 140 90 H40 A10 10 0 0 0 40 110 H160'/%3E"
+        "%3C/g%3E%3C/svg%3E\")"
+    )
     doc = f"""<!doctype html>
 <html lang="cs">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{esc_title} – {esc_brand}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@600;700&family=Roboto:wght@400;500;700&display=swap" rel="stylesheet">
   <style>
-    :root {{ color-scheme: light dark; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }}
-    body {{ max-width: 1020px; margin: 1.75rem auto; padding: 0 1rem; line-height: 1.5; }}
+    :root {{
+      color-scheme: light dark;
+      --hw-yellow: #FBB142;
+      --hw-orange: #F79420;
+      --hw-red: #EE4037;
+      --hw-red-hover: #D6332A;
+      --hw-green: #00A95D;
+      --hw-blue: #00C0F3;
+      --bg: #F7F7F7;
+      --surface: #FFFFFF;
+      --surface-alt: #F0F0F0;
+      --text: #1A1A1A;
+      --muted: #666666;
+      --border: #E0E0E0;
+      --font-head: 'Chakra Petch', 'Segoe UI', system-ui, sans-serif;
+      --font-body: 'Roboto', system-ui, -apple-system, 'Segoe UI', sans-serif;
+      font-family: var(--font-body);
+    }}
+    @media (prefers-color-scheme: dark) {{
+      :root {{
+        --bg: #141414;
+        --surface: #1E1E1E;
+        --surface-alt: #262626;
+        --text: #FFFFFF;
+        --muted: #B3B3B3;
+        --border: #333333;
+      }}
+    }}
+    body {{
+      max-width: 1060px;
+      margin: 0 auto;
+      padding: 1.5rem 1rem 2.5rem;
+      line-height: 1.5;
+      background-color: var(--bg);
+      background-image: {filament_bg};
+      color: var(--text);
+      font-family: var(--font-body);
+      font-weight: 400;
+    }}
+    h1, h2, h3, .brand-title, .stat .num, .code-box, details > summary {{
+      font-family: var(--font-head);
+      font-weight: 700;
+      letter-spacing: 0.01em;
+    }}
     h1, h2 {{ margin-top: 0; }}
-    .card {{ border: 1px solid #8884; border-radius: 10px; padding: 1.25rem; margin-bottom: 1.25rem; }}
-    .btn {{ display: inline-block; padding: 0.55rem 1rem; border-radius: 6px; border: 1px solid #0b5ed7; background: #0d6efd; color: #fff; text-decoration: none; cursor: pointer; font-weight: 600; font-size: 0.95rem; }}
-    .btn.secondary {{ background: transparent; color: #0d6efd; }}
-    .btn.sm {{ padding: 0.25rem 0.6rem; font-size: 0.82rem; }}
-    .badge {{ display: inline-block; padding: 0.15rem 0.5rem; border-radius: 999px; font-size: 0.82rem; border: 1px solid #8885; }}
-    .ok {{ background: #19875422; border-color: #198754; color: #198754; }}
-    .warn {{ background: #ffc10722; border-color: #d39e00; color: #9c7400; }}
-    .err {{ background: #dc354522; border-color: #dc3545; color: #dc3545; }}
+    h1 {{ color: var(--text); font-size: 1.65rem; }}
+    h2 {{ font-size: 1.2rem; }}
+    strong, th, label {{ font-weight: 500; }}
+    a {{ color: var(--hw-red); }}
+    .card {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1.25rem;
+      margin-bottom: 1.25rem;
+      box-shadow: 0 1px 3px #00000010;
+    }}
+    .btn {{
+      display: inline-block;
+      padding: 0.55rem 1rem;
+      border-radius: 6px;
+      border: 1px solid var(--hw-red);
+      background: var(--hw-red);
+      color: #FFFFFF;
+      text-decoration: none;
+      cursor: pointer;
+      font-family: var(--font-body);
+      font-weight: 500;
+      font-size: 0.94rem;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }}
+    .btn:hover {{ background: var(--hw-red-hover); border-color: var(--hw-red-hover); }}
+    .btn.secondary {{ background: transparent; color: var(--hw-red); border-color: var(--hw-red); }}
+    .btn.secondary:hover {{ background: #EE403715; }}
+    .btn.sm {{ padding: 0.28rem 0.65rem; font-size: 0.82rem; }}
+    .badge {{ display: inline-block; padding: 0.15rem 0.55rem; border-radius: 999px; font-size: 0.82rem; font-weight: 500; border: 1px solid var(--border); background: var(--surface-alt); color: var(--text); }}
+    .ok {{ background: #00A95D1F; border-color: var(--hw-green); color: #007A43; }}
+    .warn {{ background: #FBB14229; border-color: var(--hw-orange); color: #9E5A00; }}
+    .err {{ background: #EE40371F; border-color: var(--hw-red); color: #C92A22; }}
+    @media (prefers-color-scheme: dark) {{
+      .ok {{ color: #4CE09B; }}
+      .warn {{ color: #FFC66D; }}
+      .err {{ color: #FF7870; }}
+    }}
     table {{ width: 100%; border-collapse: collapse; font-size: 0.92rem; }}
-    th, td {{ text-align: left; padding: 0.5rem; border-bottom: 1px solid #8883; vertical-align: top; }}
-    label {{ display: block; font-weight: 600; margin-top: 0.9rem; }}
-    input, select, textarea {{ width: 100%; box-sizing: border-box; padding: 0.5rem; margin-top: 0.25rem; border: 1px solid #8886; border-radius: 6px; font: inherit; }}
-    pre {{ background: #8881; padding: 0.75rem; border-radius: 6px; overflow-x: auto; font-size: 0.85rem; margin: 0.4rem 0; }}
-    .code-box {{ font-size: 1.5rem; font-weight: 700; letter-spacing: 0.15em; padding: 0.6rem 1rem; display: inline-block; border: 2px dashed #0d6efd; border-radius: 8px; margin: 0.5rem 0; }}
-    nav {{ margin-bottom: 1.5rem; padding-bottom: 0.75rem; border-bottom: 1px solid #8883; display: flex; gap: 0.85rem; align-items: center; flex-wrap: wrap; }}
-    nav .brand {{ font-size: 1.15rem; margin-right: 0.5rem; letter-spacing: -0.02em; }}
-    nav a {{ text-decoration: none; padding: 0.25rem 0.55rem; border-radius: 6px; color: inherit; }}
-    nav a.active {{ background: #0d6efd22; color: #0d6efd; font-weight: 600; }}
+    th, td {{ text-align: left; padding: 0.55rem 0.5rem; border-bottom: 1px solid var(--border); vertical-align: top; }}
+    th {{ font-family: var(--font-head); font-weight: 700; font-size: 0.84rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }}
+    label {{ display: block; margin-top: 0.9rem; }}
+    input, select, textarea {{ width: 100%; box-sizing: border-box; padding: 0.5rem 0.6rem; margin-top: 0.25rem; border: 1px solid var(--border); border-radius: 6px; font: inherit; background: var(--surface); color: var(--text); }}
+    input:focus, select:focus, textarea:focus {{ outline: 2px solid #EE403755; border-color: var(--hw-red); }}
+    pre {{ background: var(--surface-alt); border: 1px solid var(--border); padding: 0.75rem; border-radius: 6px; overflow-x: auto; font-size: 0.84rem; margin: 0.4rem 0; }}
+    .code-box {{ font-size: 1.5rem; letter-spacing: 0.15em; padding: 0.6rem 1rem; display: inline-block; border: 2px dashed var(--hw-red); border-radius: 8px; margin: 0.5rem 0; }}
+    nav {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-bottom: 3px solid var(--hw-red);
+      border-radius: 10px;
+      margin-bottom: 1.5rem;
+      padding: 0.65rem 1rem;
+      display: flex;
+      gap: 0.55rem;
+      align-items: center;
+      flex-wrap: wrap;
+      box-shadow: 0 2px 6px #00000010;
+    }}
+    nav .brand {{
+      display: inline-flex;
+      align-items: center;
+      gap: 0.6rem;
+      text-decoration: none;
+      color: var(--text);
+      padding: 0.1rem 0.35rem 0.1rem 0;
+      margin-right: 0.35rem;
+    }}
+    .brand-logo-wrap {{
+      display: inline-flex;
+      align-items: center;
+      background: #FFFFFF;
+      border-radius: 6px;
+      padding: 4px 8px;
+      border: 1px solid #00000012;
+    }}
+    .brand-logo {{ height: 30px; width: auto; display: block; }}
+    .brand-logo-lg {{ height: 54px; width: auto; display: block; margin: 0 auto; }}
+    .login-logo {{ display: inline-flex; background: #FFFFFF; padding: 8px 14px; border-radius: 8px; border: 1px solid #00000014; margin-bottom: 0.85rem; }}
+    nav .brand-title {{ font-size: 1.2rem; color: var(--hw-red); }}
+    nav a {{ text-decoration: none; padding: 0.32rem 0.65rem; border-radius: 6px; color: var(--text); font-weight: 500; }}
+    nav a:hover {{ background: #EE403714; color: var(--hw-red); }}
+    nav a.active {{ background: var(--hw-red); color: #FFFFFF; }}
     .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.75rem; }}
     .stats {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0.75rem; margin-bottom: 1.25rem; }}
-    .stat {{ border: 1px solid #8884; border-radius: 10px; padding: 0.85rem 1rem; }}
-    .stat .num {{ font-size: 1.5rem; font-weight: 700; line-height: 1.2; }}
+    .stat {{ background: var(--surface-alt); border: 1px solid var(--border); border-top: 3px solid var(--hw-red); border-radius: 8px; padding: 0.85rem 1rem; }}
+    .stat .num {{ font-size: 1.5rem; line-height: 1.2; color: var(--text); }}
     .cmd-row {{ display: flex; gap: 0.5rem; align-items: stretch; margin-bottom: 0.6rem; }}
     .cmd-row pre {{ flex: 1; margin: 0; font-size: 0.82rem; }}
     .checks {{ display: flex; gap: 1.25rem; align-items: center; margin-top: 0.75rem; flex-wrap: wrap; }}
-    .checks label {{ display: flex; gap: 0.4rem; align-items: center; font-weight: 500; margin-top: 0; cursor: pointer; }}
+    .checks label {{ display: flex; gap: 0.4rem; align-items: center; font-weight: 400; margin-top: 0; cursor: pointer; }}
     .checks input {{ width: auto; margin-top: 0; }}
-    details.card summary, details.adv summary {{ cursor: pointer; font-weight: 600; list-style-position: inside; }}
-    details.adv {{ margin-top: 1rem; padding: 0.75rem 1rem; border: 1px dashed #8885; border-radius: 8px; }}
+    details.card summary, details.adv summary {{ cursor: pointer; list-style-position: inside; }}
+    details.adv {{ margin-top: 1rem; padding: 0.75rem 1rem; border: 1px dashed var(--border); border-radius: 8px; background: var(--surface-alt); }}
     .table-wrap {{ overflow-x: auto; }}
-    small.muted {{ opacity: 0.75; }}
+    small.muted {{ color: var(--muted); }}
+    code {{ background: var(--surface-alt); padding: 0.08rem 0.32rem; border-radius: 4px; font-size: 0.88em; }}
   </style>
 </head>
 <body>
@@ -799,6 +923,47 @@ def create_server(
             self.end_headers()
             self.wfile.write(payload)
 
+        def _brand_logo_url(self) -> str:
+            site = self._site_config()
+            fname = (site.brand_logo_filename or "").strip()
+            if not fname or "/" in fname or "\\" in fname or ".." in fname:
+                return ""
+            if cert_assets_dir is None or not cert_assets_dir.is_dir():
+                return ""
+            target = (cert_assets_dir / fname).resolve()
+            try:
+                target.relative_to(cert_assets_dir.resolve())
+            except ValueError:
+                return ""
+            return "/brand/logo" if target.is_file() else ""
+
+        def _handle_brand_logo(self) -> None:
+            site = self._site_config()
+            fname = (site.brand_logo_filename or "").strip()
+            if not fname or "/" in fname or "\\" in fname or ".." in fname:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+            ext_map = {".png": "image/png", ".svg": "image/svg+xml", ".webp": "image/webp"}
+            suffix = os.path.splitext(fname)[1].lower()
+            if suffix not in ext_map or cert_assets_dir is None or not cert_assets_dir.is_dir():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+            target = (cert_assets_dir / fname).resolve()
+            try:
+                target.relative_to(cert_assets_dir.resolve())
+            except ValueError:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+            if not target.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+            self._send_bytes(
+                HTTPStatus.OK,
+                ext_map[suffix],
+                target.read_bytes(),
+                extra_headers={"Cache-Control": "public, max-age=3600"},
+            )
+
         def _send_html(
             self,
             status: int,
@@ -812,7 +977,15 @@ def create_server(
             self._send_bytes(
                 status,
                 "text/html; charset=utf-8",
-                _page_shell(title, body, session=sess, show_nav=show_nav, brand_name=brand, active_nav=active_nav),
+                _page_shell(
+                    title,
+                    body,
+                    session=sess,
+                    show_nav=show_nav,
+                    brand_name=brand,
+                    active_nav=active_nav,
+                    logo_url=self._brand_logo_url(),
+                ),
             )
 
         def _send_json(self, status: int, data: dict[str, Any]) -> None:
@@ -840,6 +1013,10 @@ def create_server(
             if path == "/healthz":
                 users = registry.list_users()
                 self._send_json(HTTPStatus.OK, {"status": "ok", "users": len(users)})
+                return
+
+            if path == "/brand/logo":
+                self._handle_brand_logo()
                 return
 
             if path == "/cert":
@@ -1297,7 +1474,11 @@ def create_server(
 
                 if row["plan_sheet"]:
                     w_txt = f" ({u['weekly_hours_target']:g} h/t)" if (u and u.get("weekly_hours_target")) else ""
-                    plan_cell = f"<span class='badge ok'>{html.escape(row['plan_sheet'])}</span><small class='muted'>{html.escape(w_txt)}</small>"
+                    c_badge = " <span class='badge err'>⚠ Kolize</span>" if row.get("worksheet_conflict") else ""
+                    plan_cell = f"<span class='badge ok'>{html.escape(row['plan_sheet'])}</span>{c_badge}<small class='muted'>{html.escape(w_txt)}</small>"
+                elif row.get("plan_ambiguous"):
+                    cands_txt = html.escape(", ".join(row.get("plan_candidates") or []))
+                    plan_cell = f"<span class='badge warn'>⚠ Kolize příjmení</span><br><small class='muted'>Vyber: {cands_txt}</small>"
                 else:
                     plan_cell = "<span class='badge warn'>Chybí</span>"
 
@@ -1306,12 +1487,23 @@ def create_server(
                 auth_val = u["auth_mode"] if u else default_auth
                 src_val = u["source"] if u else default_src
                 ha_val = u["ha_entity_id"] if u else ""
+                if row.get("plan_ambiguous") and row.get("plan_candidates"):
+                    cand_opts = "".join(
+                        f"<option value='{html.escape(c_name)}'>{html.escape(c_name)}</option>"
+                        for c_name in row["plan_candidates"]
+                    )
+                    ws_field_html = (
+                        "<select name='worksheet_name' required style='width:auto;padding:0.2rem 0.4rem;font-size:0.82rem;margin:0'>"
+                        f"{cand_opts}</select>"
+                    )
+                else:
+                    ws_field_html = f"<input type='hidden' name='worksheet_name' value='{html.escape(ws_val)}'>"
                 actions.append(
                     "<form method='post' action='/admin/generate-config' style='display:inline;margin:0'>"
                     f"<input type='hidden' name='bookstack_email' value='{email_esc}'>"
                     f"<input type='hidden' name='user_id' value='{html.escape(row['suggested_user_id'])}'>"
                     f"<input type='hidden' name='display_name' value='{name_esc}'>"
-                    f"<input type='hidden' name='worksheet_name' value='{html.escape(ws_val)}'>"
+                    f"{ws_field_html}"
                     f"<input type='hidden' name='source' value='{html.escape(src_val)}'>"
                     f"<input type='hidden' name='auth_mode' value='{html.escape(auth_val)}'>"
                     f"<input type='hidden' name='ha_entity_id' value='{html.escape(ha_val)}'>"
@@ -1356,7 +1548,7 @@ def create_server(
                 )
                 orphan_parts.append(f"<p><strong>Docházka profily bez BookStack účtu:</strong></p><ul>{items}</ul>")
             orphan_html = (
-                "<details class='card' style='border-color:#d39e00'><summary>⚠️ Nespárované / servisní záznamy "
+                "<details class='card' style='border-color:#F79420'><summary>⚠️ Nespárované / servisní záznamy "
                 f"({len(matrix['orphan_wg']) + len(matrix['orphan_users'])})</summary>{''.join(orphan_parts)}</details>"
                 if orphan_parts
                 else ""
@@ -1371,7 +1563,22 @@ def create_server(
                 "</details>"
             )
 
+            conflict_html = ""
+            if matrix.get("worksheet_conflicts"):
+                c_items = "".join(
+                    f"<li>List <strong>{html.escape(c['worksheet'])}</strong> sdílí účty: "
+                    f"<code>{html.escape(', '.join(c['users']))}</code></li>"
+                    for c in matrix["worksheet_conflicts"]
+                )
+                conflict_html = (
+                    "<div class='card' style='border-color:#EE4037;background:#EE403714'>"
+                    "<h2>⚠ Kolize listu v Excelu</h2>"
+                    f"<ul>{c_items}</ul>"
+                    "<p style='margin:0'><small class='muted'>Dva uživatelé nesmí zapisovat do stejné záložky výkazu — změňte název listu na profilu.</small></p>"
+                    "</div>"
+                )
             body = (
+                f"{conflict_html}"
                 "<div class='card'>"
                 "<h1>Správa účtů &amp; párování přístupů</h1>"
                 "<p><small class='muted'>Jednotný přehled napříč BookStack, WireGuard VPN, Docházkou, Microsoft 365 a plánem směn.</small></p>"
@@ -1426,7 +1633,7 @@ def create_server(
 
         def _handle_login_form(self, error_msg: str = "", next_url: str = "/", status: int = HTTPStatus.OK) -> None:
             site = self._site_config()
-            err_html = f"<div class='card' style='border-color:#dc3545'><strong>Chyba:</strong> {html.escape(error_msg)}</div>" if error_msg else ""
+            err_html = f"<div class='card' style='border-color:#EE4037'><strong>Chyba:</strong> {html.escape(error_msg)}</div>" if error_msg else ""
             wiki_label = html.escape(site.wiki_name or "Interní Wiki / BookStack")
             hint = (
                 "<p><small class='muted'>Zatím nejsou importované žádné účty z BookStacku.</small></p>"
@@ -1434,12 +1641,18 @@ def create_server(
                 else f"<p><small class='muted'>Použij svůj e-mail (nebo jméno) a heslo z <strong>{wiki_label}</strong>.</small></p>"
             )
             title_esc = html.escape(site.org_name or "DDM P6")
+            login_logo = (
+                f"<div style='text-align:center'><span class='login-logo'><img class='brand-logo-lg' src='{html.escape(self._brand_logo_url())}' alt='HWLab'></span></div>"
+                if self._brand_logo_url()
+                else ""
+            )
             conn_card = _build_connection_card(site)
             body = (
                 "<div style='max-width:460px;margin:3.5rem auto'>"
                 f"{err_html}"
                 "<div class='card'>"
-                f"<h1>{title_esc} Docházka</h1>"
+                f"{login_logo}"
+                f"<h1 style='text-align:center'>{title_esc} Docházka</h1>"
                 f"{hint}"
                 "<form method='post' action='/login'>"
                 f"<input type='hidden' name='next' value='{html.escape(next_url)}'>"
@@ -1510,8 +1723,8 @@ def create_server(
             else:
                 info_html = "<p><span class='badge warn'>Zatím nenahráno</span></p>"
 
-            msg_html = f"<div class='card' style='border-color:#198754'>{html.escape(message)}</div>" if message else ""
-            err_html = f"<div class='card' style='border-color:#dc3545'><strong>Chyba:</strong> {html.escape(error_msg)}</div>" if error_msg else ""
+            msg_html = f"<div class='card' style='border-color:#00A95D'>{html.escape(message)}</div>" if message else ""
+            err_html = f"<div class='card' style='border-color:#EE4037'><strong>Chyba:</strong> {html.escape(error_msg)}</div>" if error_msg else ""
             code_field = (
                 "<label for='enroll_code'>Zvací kód týmu</label>"
                 "<input id='enroll_code' name='enroll_code' type='password' required autocomplete='off'>"
@@ -1814,19 +2027,22 @@ def create_server(
             sess_name = str(sess.get("name") or "").strip()
             wg_prof = self._find_my_wg_profile(sess)
 
-            # Match existing attendance profile strictly to the signed-in user
+            # Match existing attendance profile strictly to the signed-in user (never cross emails or bare first names)
             matched_user: UserProfile | None = None
             name_key = normalize_match_key(sess_name)
             local_key = normalize_match_key(sess_email.split("@", 1)[0]) if "@" in sess_email else ""
+            local_slug = re.sub(r"[^a-z0-9_-]+", "_", local_key).strip("_-") if local_key else ""
             for u in registry.list_users():
+                if sess_email and u.email and u.email.lower() != sess_email:
+                    continue
                 if sess_email and u.email and u.email.lower() == sess_email:
                     matched_user = u
                     break
                 u_key = normalize_match_key(u.display_name)
-                if name_key and (u_key == name_key or (u_key and u_key.split()[0] == name_key.split()[0])):
+                if name_key and len(name_key.split()) >= 2 and not u.email and u_key == name_key:
                     matched_user = u
                     break
-                if local_key and normalize_match_key(u.user_id) == local_key:
+                if local_slug and normalize_match_key(u.user_id) == local_slug:
                     matched_user = u
                     break
 
@@ -1982,7 +2198,7 @@ def create_server(
             notice = ""
             if not cfg.team.enroll_code:
                 notice = (
-                    "<div class='card' style='border-color:#d39e00'>"
+                    "<div class='card' style='border-color:#F79420'>"
                     "<strong>Upozornění:</strong> Není nastavený zvací kód <code>TEAM_ENROLL_CODE</code>. "
                     "Doporučujeme ho nastavit v <code>.env</code>, aby se nemohl přihlásit nikdo mimo tým."
                     "</div>"
@@ -2060,14 +2276,14 @@ def create_server(
                     f"<td>{src}{extras_html}</td>"
                     f"<td>{hours_cell}</td>"
                     f"<td>{ms_badge} {active_badge}</td>"
-                    f"<td>{sync_text}<br><small class='muted'>přenos: {carry} h</small></td>"
+                    f"<td>{sync_text}<br><small class='muted'>přenos: {carry:g} h</small></td>"
                     f"</tr>"
                 )
 
             alert_card = ""
             if shortfall_alerts:
                 alert_card = (
-                    "<div class='card' style='border-color:#d39e00;background:#ffc10715'>"
+                    "<div class='card' style='border-color:#F79420;background:#FBB1421A'>"
                     "<h2>⚠️ Nedostatek hodin v měsíci "
                     f"{html.escape(today.strftime('%Y-%m'))}</h2>"
                     f"<ul>{''.join(shortfall_alerts)}</ul>"
@@ -2211,7 +2427,7 @@ def create_server(
             if sess is not None and my_wg is not None:
                 wg_addr = html.escape(my_wg.address or "—")
                 my_bundle_card = (
-                    "<div class='card' style='border-color:#0d6efd'>"
+                    "<div class='card' style='border-color:#EE4037'>"
                     "<h2>🔐 Můj instalační balíček (Wi-Fi + auto-VPN)</h2>"
                     f"<p>Tvůj osobní WireGuard účet (<strong>{html.escape(my_wg.name)}</strong>, IP <code>{wg_addr}</code>) je spárovaný. "
                     "Balíček obsahuje pracovní Wi-Fi, certifikát i automatické přepínání VPN (VYP v práci, ZAP mimo práci).</p>"
@@ -2315,7 +2531,7 @@ def create_server(
                     "</select>"
                 )
 
-            err_html = f"<div class='card' style='border-color:#dc3545'><strong>Chyba:</strong> {html.escape(error_msg)}</div>" if error_msg else ""
+            err_html = f"<div class='card' style='border-color:#EE4037'><strong>Chyba:</strong> {html.escape(error_msg)}</div>" if error_msg else ""
             code_field = (
                 "<label for='enroll_code'>Zvací kód týmu</label>"
                 "<input id='enroll_code' name='enroll_code' type='password' required autocomplete='off'>"
@@ -2593,6 +2809,16 @@ def create_server(
                 self._handle_enroll_form("Vyplňte název listu v Excelu.", status=HTTPStatus.BAD_REQUEST)
                 return
 
+            ws_conflicts = registry.find_worksheet_conflicts(worksheet_name, exclude_user_id=user_id)
+            if ws_conflicts:
+                other_labels = ", ".join(f"{u.display_name or u.user_id} ({u.user_id})" for u in ws_conflicts)
+                self._handle_enroll_form(
+                    f"List '{worksheet_name}' už používá jiný uživatel ({other_labels}). "
+                    "Vyberte prosím svůj vlastní jedinečný list v Excelu (např. při stejném příjmení).",
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+
             source = field("source", "home_assistant").lower()
             if cfg.team.allowed_sources and source not in cfg.team.allowed_sources:
                 source = cfg.team.allowed_sources[0]
@@ -2850,7 +3076,7 @@ def create_server(
             if profile.auth_mode == "shared":
                 lbl_esc = html.escape(cfg.team.shared_auth_label)
                 status_text = "Sdílený účet připojen ✅" if ms_ok else "Sdílený účet čeká na přihlášení správce"
-                border_col = "#198754" if ms_ok else "#d39e00"
+                border_col = "#00A95D" if ms_ok else "#F79420"
                 auth_block = (
                     f"<div class='card' style='border-color:{border_col}'>"
                     f"<h2>{status_text}</h2>"
@@ -2859,7 +3085,7 @@ def create_server(
                 )
             elif pkce.get("status") == "pkce_pending":
                 auth_block = (
-                    "<div id='ms-status' class='card' style='border-color:#0d6efd'>"
+                    "<div id='ms-status' class='card' style='border-color:#EE4037'>"
                     "<h2>Krok 2: Připojte svůj účet Microsoft 365 (PKCE)</h2>"
                     f"{pkce_block}"
                     "</div>"
@@ -2868,7 +3094,7 @@ def create_server(
                 code_esc = html.escape(str(flow.get("user_code", "")))
                 uri_esc = html.escape(str(flow.get("verification_uri", "https://microsoft.com/devicelogin")))
                 auth_block = (
-                    "<div id='ms-status' class='card' style='border-color:#0d6efd'>"
+                    "<div id='ms-status' class='card' style='border-color:#EE4037'>"
                     "<h2>Krok 2: Připojte svůj účet Microsoft 365</h2>"
                     f"<p>1. Otevřete <a href='{uri_esc}' target='_blank' rel='noopener'>{uri_esc}</a></p>"
                     f"<p>2. Zadejte kód: <span class='code-box'>{code_esc}</span></p>"
@@ -2880,7 +3106,7 @@ def create_server(
             elif ms_ok or flow.get("status") == "completed":
                 email_esc = html.escape(profile.email or str(flow.get("email", "")))
                 auth_block = (
-                    "<div class='card' style='border-color:#198754'>"
+                    "<div class='card' style='border-color:#00A95D'>"
                     "<h2>Microsoft 365 připojeno ✅</h2>"
                     f"<p>Účet: <strong>{name_esc}</strong> ({email_esc})</p>"
                     "</div>"
@@ -2888,7 +3114,7 @@ def create_server(
             elif flow.get("status") == "error":
                 err_esc = html.escape(str(flow.get("error", "")))
                 auth_block = (
-                    "<div class='card' style='border-color:#dc3545'>"
+                    "<div class='card' style='border-color:#EE4037'>"
                     "<h2>Chyba při přihlášení Microsoft 365</h2>"
                     f"<p>{err_esc}</p>"
                     f"<p><a class='btn secondary' href='/enroll'>Zkusit znovu</a></p>"
@@ -2897,7 +3123,7 @@ def create_server(
                 )
             else:
                 auth_block = (
-                    "<div class='card' style='border-color:#d39e00'>"
+                    "<div class='card' style='border-color:#F79420'>"
                     "<h2>Microsoft 365 čeká na připojení</h2>"
                     "<p>Přihlaste se přes CLI (<code>dochazka.py login --user "
                     f"{uid_esc}</code>) nebo tlačítkem níže.</p>"
@@ -2974,7 +3200,7 @@ def create_server(
                     f"<td>{html.escape(item['weekday_cz'])}</td>"
                     f"<td>{item['planned_hours']:g} h</td>"
                     f"<td>{item['actual_hours']:g} h</td>"
-                    f"<td><strong>{item['topup_to_hours']} h</strong></td>"
+                    f"<td><strong>{item['topup_to_hours']:g} h</strong></td>"
                     f"<td>+{item['delta_hours']:g} h</td>"
                     f"</tr>"
                 )
@@ -2986,7 +3212,7 @@ def create_server(
             )
             uid_q = urllib.parse.quote(user_id)
             topup_card = (
-                "<div id='topup' class='card' style='border-color:" + ("#d39e00" if shortfall["has_shortfall"] else "#198754") + "'>"
+                "<div id='topup' class='card' style='border-color:" + ("#F79420" if shortfall["has_shortfall"] else "#00A95D") + "'>"
                 f"<h2>Měsíční minimum hodin ({html.escape(cur_month)})</h2>"
                 f"<p>Odpracováno: <strong>{shortfall['actual_to_date_hours']:g} h</strong> | "
                 f"Minimum k dnešku: <strong>{shortfall['expected_to_date_hours']:g} h</strong> | "
@@ -3117,13 +3343,13 @@ def create_server(
             saved_banner = ""
             if saved_flag == "hours":
                 saved_banner = (
-                    "<div class='card' style='border-color:#198754'>"
+                    "<div class='card' style='border-color:#00A95D'>"
                     "<strong>Uloženo:</strong> Nastavení přípočtu (bonusu) a denních limitů bylo aktualizováno."
                     "</div>"
                 )
             elif settings_error:
                 saved_banner = (
-                    "<div class='card' style='border-color:#dc3545'>"
+                    "<div class='card' style='border-color:#EE4037'>"
                     f"<strong>Chyba nastavení:</strong> {html.escape(settings_error)}"
                     "</div>"
                 )

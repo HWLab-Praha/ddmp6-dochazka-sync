@@ -213,6 +213,11 @@ def find_date_row(
     return None
 
 
+def _clean_excel_hours(value: float | int) -> int | float:
+    r = round(float(value), 2)
+    return int(round(r)) if abs(r - round(r)) < 1e-9 else r
+
+
 class GraphApiError(RuntimeError):
     """Raised when a Microsoft Graph API call fails."""
 
@@ -447,14 +452,14 @@ class GraphClient:
         row_num: int,
         start_dt: datetime,
         end_dt: datetime,
-        total_hours: int,
+        total_hours: float | int,
         excel_cfg: ExcelConfig,
         note_text: str = "",
         dry_run: bool = False,
     ) -> list[dict[str, Any]]:
         updates: list[tuple[str, Any]] = []
         if excel_cfg.hours_col:
-            updates.append((f"{excel_cfg.hours_col}{row_num}", int(total_hours)))
+            updates.append((f"{excel_cfg.hours_col}{row_num}", _clean_excel_hours(total_hours)))
         if excel_cfg.start_col:
             updates.append((f"{excel_cfg.start_col}{row_num}", start_dt.strftime(excel_cfg.time_format)))
         if excel_cfg.end_col:
@@ -706,7 +711,7 @@ class GraphClient:
         target_date: date,
         start_dt: datetime,
         end_dt: datetime,
-        total_hours: int,
+        total_hours: float | int,
         connected_minutes: float,
         ssid: str,
         calendar_cfg: CalendarConfig,
@@ -718,7 +723,7 @@ class GraphClient:
             f"Automaticky zapsaná docházka.\n"
             f"Wi-Fi síť: {ssid}\n"
             f"Čas na Wi-Fi: {connected_minutes:.0f} min ({connected_minutes / 60.0:.2f} h)\n"
-            f"Vykázáno celkem (+bonus, max cap): {total_hours} h\n"
+            f"Vykázáno celkem (+bonus, max cap): {_clean_excel_hours(total_hours):g} h\n"
             f"{marker}"
         )
         payload: dict[str, Any] = {

@@ -22,6 +22,7 @@ VALID_SOURCES = frozenset(
 )
 VALID_MATCH_MODES = frozenset({"exact", "substring"})
 VALID_ROUNDING_MODES = frozenset({"round", "ceil", "floor"})
+VALID_ROUNDING_STEPS = frozenset({0.5, 1.0})
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 
@@ -68,6 +69,7 @@ class HoursConfig:
     skip_weekends_and_holidays: bool = True
     bonus_on_non_working_days: bool = True
     bonus_items: list[dict[str, Any]] = field(default_factory=list)
+    rounding_step: float = 0.5
 
 
 def normalize_bonus_items(raw: Any) -> list[dict[str, Any]]:
@@ -199,6 +201,7 @@ class SiteConfig:
     vpn: VpnConfig = field(default_factory=VpnConfig)
     cert: CertPortalConfig = field(default_factory=CertPortalConfig)
     services: list[ServiceLink] = field(default_factory=list)
+    brand_logo_filename: str = ""
 
 
 @dataclass
@@ -360,6 +363,7 @@ def parse_site_config(raw: dict[str, Any]) -> SiteConfig:
         vpn=vpn,
         cert=cert_cfg,
         services=services,
+        brand_logo_filename=str(data.get("brand_logo_filename", "")).strip(),
     )
 
 
@@ -407,6 +411,7 @@ def site_config_to_dict(site: SiteConfig) -> dict[str, Any]:
             {"name": s.name, "url": s.url, "description": s.description}
             for s in site.services
         ],
+        "brand_logo_filename": site.brand_logo_filename,
     }
 
 
@@ -510,6 +515,10 @@ def load_config(path: Path) -> AppConfig:
     rounding_mode = str(hours_raw.get("rounding_mode", "round")).strip().lower()
     if rounding_mode not in VALID_ROUNDING_MODES:
         raise ValueError(f"Neplatný hours.rounding_mode: {rounding_mode!r}. Povoleno: {sorted(VALID_ROUNDING_MODES)}")
+
+    rounding_step = float(hours_raw.get("rounding_step", 0.5))
+    if rounding_step not in VALID_ROUNDING_STEPS:
+        raise ValueError("hours.rounding_step musí být 0.5 nebo 1.0.")
 
     default_start_hour = int(hours_raw.get("default_start_hour", 8))
     if not (0 <= default_start_hour <= 23):
@@ -649,6 +658,7 @@ def load_config(path: Path) -> AppConfig:
             skip_weekends_and_holidays=_parse_bool(hours_raw.get("skip_weekends_and_holidays", True), default=True),
             bonus_on_non_working_days=_parse_bool(hours_raw.get("bonus_on_non_working_days", True), default=True),
             bonus_items=bonus_items,
+            rounding_step=rounding_step,
         ),
         excel=ExcelConfig(
             sharepoint_url=str(excel_raw.get("sharepoint_url", "")).strip(),

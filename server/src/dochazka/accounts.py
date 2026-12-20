@@ -11,41 +11,155 @@ from .web_auth import AuthAccount, WebAuthStore
 from .wireguard import WireGuardProfile, WireGuardStore, normalize_match_key
 
 
-def _suggest_user_id(account: AuthAccount, matched_user: UserProfile | None) -> str:
-    if matched_user is not None:
-        return matched_user.user_id
-    local = account.email.split("@", 1)[0] if "@" in account.email else account.name
-    base = normalize_match_key(local or account.name)
-    if "." in base:
-        parts = [p for p in base.split(".") if p]
-        base = parts[-1] if parts else base
+def _surname_token(account: AuthAccount) -> str:
+    email_norm = account.email.strip().lower()
+    if "@" in email_norm:
+        local = normalize_match_key(email_norm.split("@", 1)[0])
+        parts = [p for p in re.split(r"[._-]+", local) if len(p) >= 2]
+        if len(parts) >= 2:
+            return parts[-1]
+    name_parts = [p for p in normalize_match_key(account.name).split() if len(p) >= 2]
+    return name_parts[-1] if name_parts else ""
+
+
+def _full_local_slug(account: AuthAccount) -> str:
+    email_norm = account.email.strip().lower()
+    raw = email_norm.split("@", 1)[0] if "@" in email_norm else account.name
+    base = normalize_match_key(raw)
     slug = re.sub(r"[^a-z0-9_-]+", "_", base).strip("_-") or "user"
     if len(slug) < 2:
         slug = slug + "_u"
     return slug[:32]
 
 
-def _match_attendance_user(account: AuthAccount, users: list[UserProfile]) -> UserProfile | None:
+def _suggest_user_id(
+    account: AuthAccount,
+    matched_user: UserProfile | None,
+    duplicate_surnames: set[str] | None = None,
+    existing_users: list[UserProfile] | None = None,
+) -> str:
+    if matched_user is not None:
+        return matched_user.user_id
+    dup = duplicate_surnames or set()
+    email_norm = account.email.strip().lower()
+    local = email_norm.split("@", 1)[0] if "@" in email_norm else account.name
+    base = normalize_match_key(local or account.name)
+    parts = [p for p in re.split(r"[._-]+", base) if p]
+    if len(parts) >= 2:
+        surname = parts[-1]
+        collision = surname in dup
+        if not collision and existing_users:
+            for u in existing_users:
+                if u.user_id == surname and (not u.email or u.email.strip().lower() != email_norm):
+                    collision = True
+                    break
+        if collision:
+            return _full_local_slug(account)
+        slug = re.sub(r"[^a-z0-9_-]+", "_", surname).strip("_-") or "user"
+    else:
+        slug = re.sub(r"[^a-z0-9_-]+", "_", base).strip("_-") or "user"
+    if len(slug) < 2:
+        slug = slug + "_u"
+    return slug[:32]
+
+
+def _match_attendance_user(
+    account: AuthAccount,
+    users: list[UserProfile],
+    used_user_ids: set[str] | None = None,
+    duplicate_surnames: set[str] | None = None,
+) -> UserProfile | None:
     email_norm = account.email.strip().lower()
     name_key = normalize_match_key(account.name)
-    name_first = name_key.split()[0] if name_key else ""
-    local_key = normalize_match_key(email_norm.split("@", 1)[0]) if "@" in email_norm else ""
-    local_parts = [p for p in re.split(r"[._-]+", local_key) if len(p) >= 2]
+    local_slug = _full_local_slug(account)
+    surname = _surname_token(account)
+    used = used_user_ids or set()
+    dup = duplicate_surnames or set()
 
+    eligible = [
+        u
+        for u in users
+        if u.user_id not in used
+        and not (email_norm and u.email and u.email.strip().lower() != email_norm)
+    ]
+
+    # 1. Exact email match
     if email_norm:
-        for u in users:
+        for u in eligible:
             if u.email and u.email.strip().lower() == email_norm:
                 return u
-    for u in users:
-        u_key = normalize_match_key(u.display_name)
-        u_first = u_key.split()[0] if u_key else ""
-        if name_key and (u_key == name_key or (name_first and u_first == name_first)):
+
+    # 2. Exact full display name match (only when user has no conflicting email)
+    if name_key and len(name_key.split()) >= 2:
+        for u in eligible:
+            if not u.email and normalize_match_key(u.display_name) == name_key:
+                return u
+
+    # 3. Exact full local slug match (e.g. jan_novak)
+    for u in eligible:
+        if normalize_match_key(u.user_id) == local_slug:
             return u
-    for u in users:
-        uid_key = normalize_match_key(u.user_id)
-        if uid_key and (uid_key == local_key or uid_key in local_parts):
-            return u
+
+    # 4. Unique surname user_id match (never match shared surnames!)
+    if surname and surname not in dup:
+        for u in eligible:
+            if normalize_match_key(u.user_id) == surname:
+                return u
+
     return None
+
+
+def _match_plan_sheets_for_account(
+    account: AuthAccount,
+    matched_user: UserProfile | None,
+    shared_sheets: list[str],
+    duplicate_surnames: set[str] | None = None,
+) -> tuple[str, bool, list[str]]:
+    if matched_user is not None and matched_user.worksheet_name:
+        return matched_user.worksheet_name, False, [matched_user.worksheet_name]
+    if not shared_sheets:
+        return "", False, []
+
+    dup = duplicate_surnames or set()
+    email_norm = account.email.strip().lower()
+    local_key = normalize_match_key(email_norm.split("@", 1)[0]) if "@" in email_norm else ""
+    local_parts = [p for p in re.split(r"[._-]+", local_key) if len(p) >= 3]
+    name_parts = [p for p in normalize_match_key(account.name).split() if len(p) >= 3]
+    surname = _surname_token(account)
+
+    distinguishing: list[str] = []
+    for tok in local_parts + name_parts:
+        if tok and tok != surname and tok not in distinguishing:
+            distinguishing.append(tok)
+
+    # Collect all candidate sheets matching surname (exact or token/substring)
+    candidates: list[str] = []
+    if surname:
+        for s in shared_sheets:
+            s_key = normalize_match_key(s)
+            s_tokens = [t for t in re.split(r"[\s._-]+", s_key) if t]
+            if s_key == surname or surname in s_tokens or surname in s_key:
+                candidates.append(s)
+
+    if not candidates:
+        # Fallback for single-token accounts without surname match (exact match only)
+        ordered = list(reversed(local_parts)) + [p for p in reversed(name_parts) if p not in local_parts]
+        for tok in ordered:
+            for s in shared_sheets:
+                if normalize_match_key(s) == tok:
+                    return s, False, [s]
+        return "", False, []
+
+    if len(candidates) == 1 and surname not in dup:
+        return candidates[0], False, candidates
+
+    # Try distinguishing tokens (first name, middle name) to disambiguate
+    for tok in distinguishing:
+        hits = [s for s in candidates if tok in normalize_match_key(s)]
+        if len(hits) == 1:
+            return hits[0], False, candidates
+
+    return "", True, candidates
 
 
 def _match_plan_sheet(
@@ -53,31 +167,8 @@ def _match_plan_sheet(
     matched_user: UserProfile | None,
     shared_sheets: list[str],
 ) -> str:
-    if matched_user is not None and matched_user.worksheet_name:
-        return matched_user.worksheet_name
-    if not shared_sheets:
-        return ""
-    email_norm = account.email.strip().lower()
-    local_key = normalize_match_key(email_norm.split("@", 1)[0]) if "@" in email_norm else ""
-    local_parts = [p for p in re.split(r"[._-]+", local_key) if len(p) >= 3]
-    # Prefer surname (last token in first.last@...)
-    ordered_tokens = list(reversed(local_parts))
-    name_parts = [p for p in normalize_match_key(account.name).split() if len(p) >= 3]
-    for p in reversed(name_parts):
-        if p not in ordered_tokens:
-            ordered_tokens.append(p)
-
-    for tok in ordered_tokens:
-        for s in shared_sheets:
-            s_key = normalize_match_key(s)
-            if s_key == tok:
-                return s
-    for tok in ordered_tokens:
-        for s in shared_sheets:
-            s_key = normalize_match_key(s)
-            if tok in s_key:
-                return s
-    return ""
+    sheet, _amb, _cands = _match_plan_sheets_for_account(account, matched_user, shared_sheets)
+    return sheet
 
 
 def _m365_status(matched_user: UserProfile | None, registry: UserRegistry, cfg: AppConfig) -> str:
@@ -100,6 +191,25 @@ def build_accounts_matrix(
     wg_profiles = wg_store.list_profiles()
     users = registry.list_users()
 
+    surname_counts: dict[str, int] = {}
+    for acc in bs_accounts:
+        s_tok = _surname_token(acc)
+        if s_tok:
+            surname_counts[s_tok] = surname_counts.get(s_tok, 0) + 1
+    duplicate_surnames = {k for k, v in surname_counts.items() if v > 1}
+
+    ws_groups: dict[str, list[UserProfile]] = {}
+    for u in users:
+        key = normalize_match_key(u.worksheet_name)
+        if key:
+            ws_groups.setdefault(key, []).append(u)
+    worksheet_conflicts = [
+        {"worksheet": grp[0].worksheet_name, "users": [u.user_id for u in grp]}
+        for grp in ws_groups.values()
+        if len(grp) > 1
+    ]
+    conflict_user_ids = {uid for item in worksheet_conflicts for uid in item["users"]}
+
     shared_sheets: list[str] = []
     if shared_plan_path is not None and shared_plan_path.is_file():
         try:
@@ -115,6 +225,7 @@ def build_accounts_matrix(
     dochazka_enrolled = 0
     m365_connected = 0
     plan_paired = 0
+    ambiguous_plans = 0
 
     for acc in bs_accounts:
         wg: WireGuardProfile | None = wg_store.find_for_user(
@@ -125,7 +236,12 @@ def build_accounts_matrix(
             matched_wg_ids.add(wg.client_id or wg.name)
             wg_paired += 1
 
-        u: UserProfile | None = _match_attendance_user(acc, users)
+        u: UserProfile | None = _match_attendance_user(
+            acc,
+            users,
+            used_user_ids=matched_user_ids,
+            duplicate_surnames=duplicate_surnames,
+        )
         if u is not None:
             matched_user_ids.add(u.user_id)
             dochazka_enrolled += 1
@@ -134,9 +250,16 @@ def build_accounts_matrix(
         if m365 in ("own_ok", "shared_ok"):
             m365_connected += 1
 
-        sheet_name = _match_plan_sheet(acc, u, shared_sheets)
+        sheet_name, plan_ambiguous, plan_candidates = _match_plan_sheets_for_account(
+            acc,
+            u,
+            shared_sheets,
+            duplicate_surnames=duplicate_surnames,
+        )
         if sheet_name:
             plan_paired += 1
+        if plan_ambiguous:
+            ambiguous_plans += 1
 
         weekly_target: float | None = None
         if u is not None and isinstance(u.ideal_week, dict):
@@ -178,7 +301,15 @@ def build_accounts_matrix(
                 ),
                 "m365_status": m365,
                 "plan_sheet": sheet_name,
-                "suggested_user_id": _suggest_user_id(acc, u),
+                "plan_ambiguous": plan_ambiguous,
+                "plan_candidates": plan_candidates,
+                "worksheet_conflict": bool(u is not None and u.user_id in conflict_user_ids),
+                "suggested_user_id": _suggest_user_id(
+                    acc,
+                    u,
+                    duplicate_surnames=duplicate_surnames,
+                    existing_users=users,
+                ),
             }
         )
 
@@ -197,6 +328,7 @@ def build_accounts_matrix(
         "rows": rows,
         "orphan_wg": orphan_wg,
         "orphan_users": orphan_users,
+        "worksheet_conflicts": worksheet_conflicts,
         "summary": {
             "bookstack_total": len(bs_accounts),
             "bookstack_admins": sum(1 for a in bs_accounts if a.is_admin),
@@ -206,5 +338,7 @@ def build_accounts_matrix(
             "m365_connected": m365_connected,
             "plan_sheets_total": len(shared_sheets),
             "plan_paired": plan_paired,
+            "ambiguous_plans": ambiguous_plans,
+            "worksheet_conflicts": len(worksheet_conflicts),
         },
     }

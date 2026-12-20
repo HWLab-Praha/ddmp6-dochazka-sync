@@ -1934,13 +1934,13 @@ def test_bookstack_bcrypt_login_gate_shared_auth_and_shared_plan(tmp_path: Path)
         ),
     )
     registry = UserRegistry(cfg.team.users_dir)
-    admin_prof = registry.save_user(UserProfile(user_id="admin_uid", worksheet_name="NovakA", auth_mode="own"))
+    admin_prof = registry.save_user(UserProfile(user_id="admin_uid", worksheet_name="AdminTab", auth_mode="own"))
     registry.user_token_cache_path("admin_uid").write_text("fake-cache", encoding="utf-8")
 
     sync_res = sync_users_from_shared_plan(shared_plan, registry)
-    assert sync_res["matched_users"] == ["admin_uid"]
+    assert sync_res["matched_users"] == []
 
-    member_prof = registry.save_user(UserProfile(user_id="member_uid", worksheet_name="NovakA", auth_mode="shared"))
+    member_prof = registry.save_user(UserProfile(user_id="member_uid", worksheet_name="MemberTab", auth_mode="shared"))
     member_cfg = build_user_config(cfg, member_prof, registry)
     assert member_cfg.auth.token_cache_path == registry.user_token_cache_path("admin_uid")
     assert member_cfg.calendar.enabled is False
@@ -3084,7 +3084,7 @@ def test_configurable_bonus_manual_override_api_and_web_ui(tmp_path: Path) -> No
         dry_run=True,
     )
     assert res15["bonus_hours_applied"] == pytest.approx(1.5)
-    assert res15["excel_hours"] == 8  # 7.5 rounds half-up to 8
+    assert res15["excel_hours"] == 7.5  # 6.0 + 1.5 -> 7.5 (0.5 h step)
 
     with pytest.raises(ValueError):
         log_manual_work_entry(
@@ -3239,6 +3239,236 @@ def test_configurable_bonus_manual_override_api_and_web_ui(tmp_path: Path) -> No
         assert gen_pkg["user"]["bonus_hours"] == 0.0
         assert gen_pkg["user"]["bonus_on_non_working_days"] is False
         assert gen_pkg["user"]["max_hours_per_day"] == 9
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_half_hour_rounding_end_to_end(tmp_path: Path) -> None:
+    from dochazka.graph_client import GraphClient
+
+    # 0.5 h rounding rules (half-up)
+    assert compute_earned_hours(375.0, date(2026, 9, 25), bonus_hours=0.0, rounding_step=0.5) == 6.5  # 6h15m -> 6.5
+    assert compute_earned_hours(374.0, date(2026, 9, 25), bonus_hours=0.0, rounding_step=0.5) == 6.0  # 6h14m -> 6.0
+    assert compute_earned_hours(405.0, date(2026, 9, 25), bonus_hours=0.0, rounding_step=0.5) == 7.0  # 6h45m -> 7.0
+    assert compute_earned_hours(375.0, date(2026, 9, 25), bonus_hours=0.0, rounding_step=1.0) == 6.0
+
+    # Carryover with 0.5 h precision & 12 h cap
+    alloc1 = allocate_excel_day(
+        date(2026, 9, 25),
+        600.0,  # 10 h
+        carryover_in=0.0,
+        bonus_hours=2.5,
+        max_hours_per_day=12,
+        rounding_step=0.5,
+    )
+    assert alloc1.earned_hours == 12.5
+    assert alloc1.excel_hours == 12.0
+    assert alloc1.carryover_out == 0.5
+
+    alloc2 = allocate_excel_day(
+        date(2026, 9, 29),
+        180.0,  # 3 h
+        carryover_in=alloc1.carryover_out,
+        bonus_hours=0.0,
+        max_hours_per_day=12,
+        rounding_step=0.5,
+    )
+    assert alloc2.excel_hours == 3.5
+    assert alloc2.carryover_out == 0.0
+
+    # GraphClient.update_attendance_row keeps 7.5 float and normalizes 8.0 -> 8 int
+    gc = GraphClient("dummy-token")
+    ecfg = ExcelConfig(
+        sharepoint_url="https://example.invalid/x.xlsx",
+        worksheet_name="Test",
+        date_col="A",
+        hours_col="C",
+        start_col="",
+        end_col="",
+        note_col="",
+        protect_formulas=True,
+        time_format="%H:%M",
+    )
+    r_half = gc.update_attendance_row("d", "i", "Test", 5, datetime(2026, 9, 25, 8, 0), datetime(2026, 9, 25, 15, 30), 7.5, ecfg, dry_run=True)
+    assert r_half[0]["value"] == 7.5
+    r_whole = gc.update_attendance_row("d", "i", "Test", 5, datetime(2026, 9, 25, 8, 0), datetime(2026, 9, 25, 16, 0), 8.0, ecfg, dry_run=True)
+    assert r_whole[0]["value"] == 8 and isinstance(r_whole[0]["value"], int)
+
+    # Monthly shortfall + topup preserve 6.5 h Friday
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "auth": {"tenant_id": "t", "client_id": "c"},
+                "hours": {"bonus_hours": 3, "max_hours_per_day": 12, "rounding_step": 0.5},
+                "excel": {"sharepoint_url": "https://example.invalid/x.xlsx", "worksheet_name": "Test", "hours_col": "C"},
+                "team": {"users_dir": str(tmp_path / "users")},
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    assert cfg.hours.rounding_step == 0.5
+    iw = _sample_ideal_week_dict()
+    iw["days"]["fri"]["planned_hours"] = 6.5
+    store = AttendanceStore(tmp_path / "att.json")
+    rep = compute_monthly_shortfall(cfg, store, iw, 2026, 9, today=date(2026, 9, 4))
+    fri = [d for d in rep["deficient_days"] if d["date"] == "2026-09-04"][0]
+    assert fri["topup_to_hours"] == 6.5
+
+    res_top = apply_monthly_topup(cfg, store, iw, 2026, 9, today=date(2026, 9, 4), dry_run=True, skip_excel=True, skip_calendar=True)
+    fri_top = [d for d in res_top["days"] if d["date"] == "2026-09-04"][0]
+    assert fri_top["new_hours"] == 6.5
+
+
+def test_same_surname_collisions_and_brand_identity(tmp_path: Path) -> None:
+    import bcrypt
+
+    from dochazka.accounts import build_accounts_matrix
+    from dochazka.web_auth import AuthAccount, WebAuthStore
+    from dochazka.wireguard import WireGuardProfile, WireGuardStore
+
+    # Shared plan with two colliding surname tabs (pure stdlib OOXML zip)
+    plan_path = tmp_path / "data" / "shared_ideal_week.xlsx"
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
+    plan_path.write_bytes(
+        _make_synthetic_xlsx(
+            [
+                ("Novak", "visible", [(1, {"A": ("Pracovní doba", None)})]),
+                ("Novak Druha", "visible", [(1, {"A": ("Pracovní doba", None)})]),
+            ]
+        )
+    )
+
+    # BookStack accounts sharing surname Novak
+    auth_path = tmp_path / "data" / "auth_users.json"
+    auth_store = WebAuthStore(auth_path)
+    pw_hash = bcrypt.hashpw(b"pw123", bcrypt.gensalt(rounds=4)).decode("ascii")
+    auth_store.import_accounts(
+        [
+            AuthAccount(name="Admin", email="admin@example.invalid", password_hash=pw_hash, is_admin=True),
+            AuthAccount(name="Jakub", email="jakub.novak@example.invalid", password_hash=pw_hash, is_admin=False),
+            AuthAccount(name="Klara", email="klara.novak@example.invalid", password_hash=pw_hash, is_admin=False),
+        ]
+    )
+
+    wg_path = tmp_path / "data" / "wireguard_profiles.json"
+    wg_store = WireGuardStore(wg_path)
+    wg_store.save_profiles(
+        [
+            WireGuardProfile(client_id="1", name="Jakub", email="jakub.novak@example.invalid", address="198.51.100.11", enabled=True, conf_text="[Interface]\n"),
+            WireGuardProfile(client_id="2", name="Klara", email="klara.novak@example.invalid", address="198.51.100.12", enabled=True, conf_text="[Interface]\n"),
+        ]
+    )
+    # Never cross-match a profile belonging to a different email
+    klara_wg = wg_store.find_for_user(email="klara.novak@example.invalid", display_name="Jakub")
+    assert klara_wg is not None and klara_wg.email == "klara.novak@example.invalid"
+    assert wg_store.find_for_user(email="other@example.invalid", display_name="Jakub") is None
+
+    # Brand logo asset inside cert_assets_dir
+    cert_dir = tmp_path / "cert_assets"
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    logo_bytes = b"\x89PNG\r\n\x1a\nfake-logo"
+    (cert_dir / "hwlab-logo.png").write_bytes(logo_bytes)
+
+    site_path = tmp_path / "data" / "site_config.json"
+    site_path.write_text(
+        json.dumps({"portal_name": "Infranet", "org_name": "HWLab", "brand_logo_filename": "hwlab-logo.png"}),
+        encoding="utf-8",
+    )
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "auth": {"tenant_id": "t", "client_id": "c"},
+                "excel": {"sharepoint_url": "https://example.invalid/x.xlsx", "worksheet_name": "Test"},
+                "team": {
+                    "users_dir": str(tmp_path / "users"),
+                    "login_required": True,
+                    "auth_users_path": str(auth_path),
+                    "shared_plan_path": str(plan_path),
+                    "site_config_path": str(site_path),
+                    "wireguard_profiles_path": str(wg_path),
+                    "cert_assets_dir": str(cert_dir),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    registry = UserRegistry(cfg.team.users_dir)
+
+    # Enroll Jakub with sheet Novak; Klara must NOT match Jakub or auto-pick Novak
+    registry.save_user(UserProfile(user_id="jakub_novak", display_name="Jakub", email="jakub.novak@example.invalid", worksheet_name="Novak"))
+    matrix = build_accounts_matrix(auth_store, wg_store, registry, cfg, shared_plan_path=plan_path)
+    by_email = {r["email"]: r for r in matrix["rows"]}
+    assert by_email["jakub.novak@example.invalid"]["suggested_user_id"] == "jakub_novak"
+    assert by_email["jakub.novak@example.invalid"]["plan_sheet"] == "Novak"
+    assert by_email["klara.novak@example.invalid"]["user"] is None
+    assert by_email["klara.novak@example.invalid"]["suggested_user_id"] == "klara_novak"
+    assert by_email["klara.novak@example.invalid"]["plan_ambiguous"] is True
+    assert by_email["klara.novak@example.invalid"]["plan_candidates"] == ["Novak", "Novak Druha"]
+
+    # Web UI checks: brand identity + public /brand/logo + /enroll duplicate guard + /accounts dropdown
+    server = create_server(cfg, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect())
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/brand/logo") as r_logo:
+            assert r_logo.status == 200
+            assert r_logo.headers.get("Content-Type") == "image/png"
+            assert r_logo.read() == logo_bytes
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/login") as r_log:
+            log_html = r_log.read().decode("utf-8")
+        assert "Chakra Petch" in log_html
+        assert "#EE4037" in log_html
+        assert "/brand/logo" in log_html
+
+        with pytest.raises(urllib.error.HTTPError) as e_a:
+            opener.open(
+                urllib.request.Request(
+                    f"http://127.0.0.1:{port}/login",
+                    data=urllib.parse.urlencode({"identifier": "admin@example.invalid", "password": "pw123"}).encode("utf-8"),
+                    method="POST",
+                )
+            )
+        admin_cookie = e_a.value.headers.get("Set-Cookie", "").split(";", 1)[0]
+
+        with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/accounts", headers={"Cookie": admin_cookie})) as r_acc:
+            acc_html = r_acc.read().decode("utf-8")
+        assert "Kolize příjmení" in acc_html
+        assert "<option value='Novak Druha'>Novak Druha</option>" in acc_html
+
+        # Attempting to enroll Klara onto Jakub's already-taken 'Novak' sheet must return 400
+        with pytest.raises(urllib.error.HTTPError) as e_dup:
+            opener.open(
+                urllib.request.Request(
+                    f"http://127.0.0.1:{port}/enroll",
+                    data=urllib.parse.urlencode(
+                        {
+                            "user_id": "klara_novak",
+                            "display_name": "Klara",
+                            "worksheet_name": "Novak",
+                            "source": "home_assistant",
+                        }
+                    ).encode("utf-8"),
+                    headers={"Cookie": admin_cookie},
+                    method="POST",
+                )
+            )
+        assert e_dup.value.code == 400
+        assert "Novak" in e_dup.value.read().decode("utf-8")
     finally:
         server.shutdown()
         server.server_close()

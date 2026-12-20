@@ -45,6 +45,7 @@
     "max_hours_per_day": 12,
     "min_wifi_minutes": 15,
     "rounding_mode": "round",
+    "rounding_step": 0.5,
     "default_start_hour": 8,
     "round_start_minutes": 15,
     "skip_weekends_and_holidays": true,

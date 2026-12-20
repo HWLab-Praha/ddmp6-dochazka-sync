@@ -12,6 +12,7 @@ from typing import Any
 
 from .config import VALID_SOURCES, AppConfig, normalize_bonus_items, resolve_bonus_hours
 from .presence import parse_mac_list, parse_tag_list
+from .wireguard import normalize_match_key
 
 USER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 
@@ -234,6 +235,19 @@ class UserRegistry:
             return False
         shutil.rmtree(target_dir)
         return True
+
+    def find_worksheet_conflicts(self, worksheet_name: str, exclude_user_id: str = "") -> list[UserProfile]:
+        target_key = normalize_match_key(worksheet_name)
+        if not target_key:
+            return []
+        excl = exclude_user_id.strip().lower()
+        conflicts: list[UserProfile] = []
+        for u in self.list_users(enabled_only=True):
+            if excl and u.user_id == excl:
+                continue
+            if normalize_match_key(u.worksheet_name) == target_key:
+                conflicts.append(u)
+        return conflicts
 
 
 def build_user_config(base_cfg: AppConfig, profile: UserProfile, registry: UserRegistry) -> AppConfig:

@@ -204,10 +204,10 @@ def _build_excel_note(cfg: AppConfig, allocation: DailyExcelAllocation) -> str:
         else:
             parts.append(f"Práce {phys_h:.1f} h")
     if allocation.carryover_in > 0:
-        parts.append(f"přenos +{allocation.carryover_in} h")
+        parts.append(f"přenos +{allocation.carryover_in:g} h")
     if allocation.carryover_out > 0:
         next_day = cz_next_working_day(allocation.target_date)
-        parts.append(f"zbytek {allocation.carryover_out} h → {next_day.isoformat()}")
+        parts.append(f"zbytek {allocation.carryover_out:g} h → {next_day.isoformat()}")
     return ", ".join(parts)
 
 
@@ -216,7 +216,7 @@ def _print_day_status(
     target_date: date,
     record: dict[str, Any],
     source: str,
-    carryover_in: int,
+    carryover_in: float,
     label: str = "",
 ) -> None:
     connected_min = total_connected_minutes(record, poll_interval_minutes=cfg.wifi.poll_interval_minutes)
@@ -231,6 +231,7 @@ def _print_day_status(
         rounding_mode=cfg.hours.rounding_mode,
         skip_weekends_and_holidays=cfg.hours.skip_weekends_and_holidays,
         bonus_on_non_working_days=cfg.hours.bonus_on_non_working_days,
+        rounding_step=cfg.hours.rounding_step,
     )
 
     if label:
@@ -248,13 +249,13 @@ def _print_day_status(
 
     bonus_label = format_bonus_detail(cfg.hours.bonus_hours, cfg.hours.bonus_items)
     print(
-        f"Excel (výkaz):     list '{cfg.excel.worksheet_name}' | přenos z minula: {allocation.carryover_in} h | "
-        f"vyděláno dnes ({bonus_label}): {allocation.earned_hours} h | "
-        f"zápis do Excelu: {allocation.excel_hours} h (max {cfg.hours.max_hours_per_day} h)"
+        f"Excel (výkaz):     list '{cfg.excel.worksheet_name}' | přenos z minula: {allocation.carryover_in:g} h | "
+        f"vyděláno dnes ({bonus_label}): {allocation.earned_hours:g} h | "
+        f"zápis do Excelu: {allocation.excel_hours:g} h (max {cfg.hours.max_hours_per_day} h)"
     )
     if allocation.carryover_out > 0:
         next_day = cz_next_working_day(target_date)
-        print(f"Přenos dál:        {allocation.carryover_out} h → {next_day.isoformat()} ({_describe_day_type(next_day)})")
+        print(f"Přenos dál:        {allocation.carryover_out:g} h → {next_day.isoformat()} ({_describe_day_type(next_day)})")
     else:
         print("Přenos dál:        0 h")
 
@@ -627,8 +628,8 @@ def _sync_single_date(
     target_date: date,
     *,
     source_override: str | None = None,
-    hours_override: int | None = None,
-    carryover_in_override: int | None = None,
+    hours_override: float | None = None,
+    carryover_in_override: float | None = None,
     dry_run: bool = False,
     skip_excel: bool = False,
     skip_calendar: bool = False,
@@ -641,7 +642,7 @@ def _sync_single_date(
     sessions = get_session_tuples(record)
 
     carryover_in = (
-        max(0, int(carryover_in_override))
+        max(0.0, round(float(carryover_in_override), 2))
         if carryover_in_override is not None
         else store.get_carryover_in(target_date)
     )
@@ -655,13 +656,14 @@ def _sync_single_date(
         rounding_mode=cfg.hours.rounding_mode,
         skip_weekends_and_holidays=cfg.hours.skip_weekends_and_holidays,
         bonus_on_non_working_days=cfg.hours.bonus_on_non_working_days,
+        rounding_step=cfg.hours.rounding_step,
     )
 
     if hours_override is not None:
-        excel_hours_to_write = int(hours_override)
+        excel_hours_to_write = round(float(hours_override), 2)
         if excel_hours_to_write < 0 or excel_hours_to_write > cfg.hours.max_hours_per_day:
             raise ValueError(
-                f"Zadaný počet hodin ({excel_hours_to_write}) musí být v rozsahu 0..{cfg.hours.max_hours_per_day}."
+                f"Zadaný počet hodin ({excel_hours_to_write:g}) musí být v rozsahu 0..{cfg.hours.max_hours_per_day}."
             )
     else:
         excel_hours_to_write = allocation.excel_hours
@@ -677,15 +679,15 @@ def _sync_single_date(
     ):
         print(
             f"{prefix}UPOZORNĚNÍ: {target_date.isoformat()} je {_describe_day_type(target_date)}, "
-            f"přesto zapisuji ručně zadaných {excel_hours_to_write} h."
+            f"přesto zapisuji ručně zadaných {excel_hours_to_write:g} h."
         )
 
     mode_tag = "[DRY-RUN] " if dry_run else ""
     print(
         f"{mode_tag}{prefix}{target_date.isoformat()} ({_describe_day_type(target_date)}, zdroj={source}): "
         f"fyzicky {_format_minutes_hm(connected_min)} | "
-        f"Excel: {excel_hours_to_write} h (přenos in={allocation.carryover_in} h, "
-        f"vyděláno={allocation.earned_hours} h, přenos out={allocation.carryover_out} h)"
+        f"Excel: {excel_hours_to_write:g} h (přenos in={allocation.carryover_in:g} h, "
+        f"vyděláno={allocation.earned_hours:g} h, přenos out={allocation.carryover_out:g} h)"
     )
 
     if not do_excel and not do_calendar:
@@ -694,7 +696,7 @@ def _sync_single_date(
         if allocation.carryover_out > 0:
             next_day = cz_next_working_day(target_date)
             print(
-                f"{prefix}  Bez zápisu dnes; {allocation.carryover_out} h se přenáší na "
+                f"{prefix}  Bez zápisu dnes; {allocation.carryover_out:g} h se přenáší na "
                 f"{next_day.isoformat()} ({_describe_day_type(next_day)})."
             )
         else:
@@ -800,8 +802,8 @@ def _run_sync_for_date(
     target_date: date,
     *,
     source_override: str | None = None,
-    hours_override: int | None = None,
-    carryover_in_override: int | None = None,
+    hours_override: float | None = None,
+    carryover_in_override: float | None = None,
     no_catchup: bool = False,
     dry_run: bool = False,
     skip_excel: bool = False,
@@ -1525,8 +1527,8 @@ def build_parser() -> argparse.ArgumentParser:
         choices=sorted(VALID_SOURCES),
         help="Přepsat zdroj dat pro tento příkaz.",
     )
-    p_sync.add_argument("--hours", type=int, help="Ručně přepsat počet hodin zapsaných do Excelu.")
-    p_sync.add_argument("--carryover-in", type=int, help="Ručně přepsat počáteční přenos hodin z předchozího dne.")
+    p_sync.add_argument("--hours", type=float, help="Ručně přepsat počet hodin zapsaných do Excelu (např. 7.5).")
+    p_sync.add_argument("--carryover-in", type=float, help="Ručně přepsat počáteční přenos hodin z předchozího dne (např. 1.5).")
     p_sync.add_argument("--no-catchup", action="store_true", help="Nedoplňovat automaticky vynechané předchozí dny.")
     p_sync.add_argument("--dry-run", action="store_true", help="Pouze simulovat bez skutečného zápisu.")
     p_sync.add_argument("--skip-excel", action="store_true", help="Přeskočit zápis do Excelu.")

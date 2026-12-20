@@ -119,6 +119,8 @@ class WireGuardStore:
 
         for cand in candidates:
             for p in profiles:
+                if email_norm and p.email and p.email.lower() != email_norm:
+                    continue
                 if normalize_match_key(p.name) == cand:
                     return p
         return None
