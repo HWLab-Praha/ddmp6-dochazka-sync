@@ -2358,6 +2358,9 @@ def test_admin_generate_enroll_config_and_start_login(tmp_path: Path) -> None:
             "org_name": "Demo",
             "portal_url": "https://portal.example.local",
             "cert_url": "http://cert.example.local",
+            "cert_crt_url": "http://cert.example.local/ca.crt",
+            "local_wifi_name": "Office-Test-WiFi",
+            "local_wifi_password": "very-secret-wifi-pass",
             "vpn": {"enabled": True, "protocol": "WireGuard", "contact": "Správce"},
         },
         site_path,
@@ -2412,11 +2415,16 @@ def test_admin_generate_enroll_config_and_start_login(tmp_path: Path) -> None:
                 "ha_entity_id": "sensor.phone_wifi",
                 "include_site": "1",
                 "include_enroll_code": "1",
+                "include_wifi_password": "1",
             }
         ).encode("utf-8")
         with pytest.raises(urllib.error.HTTPError) as e_forb:
             opener.open(urllib.request.Request(f"http://127.0.0.1:{port}/admin/generate-config", data=form_gen, headers={"Cookie": user_cookie}, method="POST"))
         assert e_forb.value.code == 403
+
+        # Login HTML must NEVER expose local_wifi_password
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/login") as r_login:
+            assert "very-secret-wifi-pass" not in r_login.read().decode("utf-8")
 
         # Login as admin -> generates downloadable enroll JSON without server secrets
         with pytest.raises(urllib.error.HTTPError) as e_a:
@@ -2440,9 +2448,28 @@ def test_admin_generate_enroll_config_and_start_login(tmp_path: Path) -> None:
 
         assert pkg["schema"] == "ddmp6-dochazka-enroll/v1"
         assert pkg["portal_url"] == "https://portal.example.local"
+        assert pkg["cert_crt_url"] == "http://cert.example.local/ca.crt"
+        assert pkg["local_wifi_name"] == "Office-Test-WiFi"
+        assert pkg["local_wifi_password"] == "very-secret-wifi-pass"
         assert pkg["vpn"]["enabled"] is True
         assert pkg["enroll_code"] == "team-secret-123"
         assert pkg["user"]["auth_mode"] == "own"
+
+        # Without include_wifi_password, Wi-Fi password must be omitted
+        form_gen_nopw = urllib.parse.urlencode(
+            {
+                "user_id": "novy_clen",
+                "worksheet_name": "NovyC",
+                "auth_mode": "own",
+                "source": "home_assistant",
+                "include_site": "1",
+            }
+        ).encode("utf-8")
+        with urllib.request.urlopen(
+            urllib.request.Request(f"http://127.0.0.1:{port}/admin/generate-config", data=form_gen_nopw, headers={"Cookie": admin_cookie}, method="POST")
+        ) as r_nopw:
+            nopw_pkg = json.loads(r_nopw.read().decode("utf-8"))
+        assert "local_wifi_password" not in nopw_pkg
 
         # Round-trip generated file into POST /api/enroll/import with start_login=true (no session cookie!)
         pkg["start_login"] = True

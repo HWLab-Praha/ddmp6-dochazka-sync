@@ -23,7 +23,11 @@ Tento návod je určený **pro členy týmu DDM P6**. Nic nemusíš instalovat n
   - **Automaticky přes Home Assistant senzor** — stačí se jednou zaregistrovat na `/enroll` (nebo nahrát připravený `enroll.json`).
 
 ### 3. Vyplň registraci (`/enroll`) — nebo nahraj `<user_id>.enroll.json` od správce
-> **Nejrychlejší cesta (soubor od správce / AI agent):** správce ti na `/admin/plan` může jedním kliknutím vygenerovat `<user_id>.enroll.json` (obsahuje URL portálu, certifikát, nastavení WireGuard VPN i tvůj profil). Ten buď nahraj na `/enroll` v sekci **Rychlá registrace z konfiguračního souboru (.json)**, nebo jej společně s `AGENTS.md` předej svému AI agentovi — provede celý onboarding i přihlášení k osobnímu Outlook kalendáři automaticky.
+> **Nejrychlejší cesta (soubor od správce — 1 příkaz):** správce ti na `/admin/plan` vygeneruje `<user_id>.enroll.json` (obsahuje URL portálu, certifikát, nastavení pracovní Wi-Fi, WireGuard VPN i tvůj profil).
+> - **Windows (PowerShell):** `powershell -ExecutionPolicy Bypass -File .\client\setup-user.ps1 -ConfigFile .\<user_id>.enroll.json`
+> - **Linux / macOS:** `bash ./client/setup-user.sh ./<user_id>.enroll.json`
+>
+> Skript se automaticky připojí k pracovní Wi-Fi (pokud ještě nejsi připojen), na Windows nainstaluje lokální CA certifikát, provede registraci a zobrazí kód pro přihlášení k osobnímu Outlook kalendáři. Ten samý soubor můžeš i ručně nahrát na `/enroll` nebo předat AI agentovi společně s `AGENTS.md`.
 >
 > Případně si zkopíruj `client/enroll.example.json` (nebo stáhni šablonu přímo na `<PORTAL_URL>/enroll/template.json`), doplň své údaje a nahraj ho na `/enroll`.
 

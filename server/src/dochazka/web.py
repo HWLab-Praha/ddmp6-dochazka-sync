@@ -374,6 +374,7 @@ def _build_user_enroll_package(
     tz_name: str = "Europe/Prague",
     include_site: bool = True,
     include_enroll_code: bool = True,
+    include_wifi_password: bool = True,
 ) -> dict[str, Any]:
     package: dict[str, Any] = {
         "schema": "ddmp6-dochazka-enroll/v1",
@@ -381,11 +382,13 @@ def _build_user_enroll_package(
         "instructions": {
             "human_guide": "client/README.md",
             "agent_guide": "AGENTS.md",
+            "windows_script": "client/setup-user.ps1 -ConfigFile .\\<user_id>.enroll.json",
+            "unix_script": "bash client/setup-user.sh ./<user_id>.enroll.json",
             "steps": [
+                "Spusť uživatelský instalační skript (client/setup-user.ps1 na Windows nebo client/setup-user.sh na Linux/macOS) — automaticky připojí pracovní Wi-Fi (pokud nejsi připojen), nainstaluje lokální CA certifikát a provede registraci.",
                 "Pokud nejsi na pracovní síti, zapni WireGuard VPN podle sekce 'vpn' (máš-li ji zde).",
-                "Volitelně nainstaluj lokální CA certifikát z 'cert_url' pro důvěryhodné HTTPS.",
-                "Nahraj tento soubor na '<portal_url>/enroll' (nebo jej předej AI agentovi: POST '<portal_url>/api/enroll/import' se start_login=true).",
-                "Pokud máš auth_mode='own', potvrď zobrazený 8znakový kód na https://microsoft.com/devicelogin (tím se připojí i osobní Outlook kalendář).",
+                "Případně nahraj tento soubor ručně na '<portal_url>/enroll' (nebo jej předej AI agentovi: POST '<portal_url>/api/enroll/import' se start_login=true).",
+                "Pokud máš auth_mode='own', potvrď zobrazený kód na https://login.microsoft.com/device (tím se připojí i osobní Outlook kalendář).",
             ],
         },
         "user": user_data,
@@ -394,8 +397,12 @@ def _build_user_enroll_package(
         sdict = site_config_to_dict(site)
         package["portal_url"] = sdict["portal_url"]
         package["cert_url"] = sdict["cert_url"]
+        if sdict.get("cert_crt_url"):
+            package["cert_crt_url"] = sdict["cert_crt_url"]
         package["wiki_url"] = sdict["wiki_url"]
         package["local_wifi_name"] = sdict["local_wifi_name"]
+        if include_wifi_password and sdict.get("local_wifi_password"):
+            package["local_wifi_password"] = sdict["local_wifi_password"]
         package["vpn"] = sdict["vpn"]
     if include_enroll_code and cfg.team.enroll_code:
         package["enroll_code"] = cfg.team.enroll_code
@@ -823,6 +830,11 @@ def create_server(
                 if cfg.team.enroll_code
                 else ""
             )
+            gen_wifi_pw_chk = (
+                "<label><input type='checkbox' name='include_wifi_password' value='1' checked> Přiložit heslo pracovní Wi-Fi (pro automatické připojení ve skriptu)</label>"
+                if site.local_wifi_password
+                else ""
+            )
 
             body = (
                 f"{msg_html}{err_html}"
@@ -856,6 +868,7 @@ def create_server(
                 "<input id='gen_ha' name='ha_entity_id' placeholder='nebo ruční ID entity (např. sensor.telefon_wifi_connection)'>"
                 "<div class='checks'>"
                 "<label><input type='checkbox' name='include_site' value='1' checked> Přiložit URL portálu, certifikát a VPN nastavení</label>"
+                f"{gen_wifi_pw_chk}"
                 f"{gen_enroll_chk}"
                 "</div>"
                 "<p style='margin-top:1rem'><button class='btn' type='submit'>Vygenerovat a stáhnout .enroll.json</button></p>"
@@ -919,6 +932,7 @@ def create_server(
 
             include_site = bool(form.get("include_site"))
             include_enroll_code = bool(form.get("include_enroll_code"))
+            include_wifi_password = bool(form.get("include_wifi_password"))
             site = self._site_config()
 
             user_data: dict[str, Any] = {
@@ -940,6 +954,7 @@ def create_server(
                 tz_name=cfg.scheduler.timezone,
                 include_site=include_site,
                 include_enroll_code=include_enroll_code,
+                include_wifi_password=include_wifi_password,
             )
             payload = (json.dumps(package, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
             self._send_bytes(

@@ -117,10 +117,12 @@ class SiteConfig:
     org_name: str = "DDM P6"
     portal_url: str = ""
     cert_url: str = ""
+    cert_crt_url: str = ""
     wiki_url: str = ""
     wiki_name: str = "Interní Wiki / BookStack"
     local_network_label: str = "Lokální síť"
     local_wifi_name: str = ""
+    local_wifi_password: str = ""
     vpn: VpnConfig = field(default_factory=VpnConfig)
 
 
@@ -241,10 +243,12 @@ def parse_site_config(raw: dict[str, Any]) -> SiteConfig:
         org_name=str(data.get("org_name", "DDM P6")).strip() or "DDM P6",
         portal_url=str(data.get("portal_url", "")).strip().rstrip("/"),
         cert_url=str(data.get("cert_url", "")).strip().rstrip("/"),
+        cert_crt_url=str(data.get("cert_crt_url", "")).strip(),
         wiki_url=str(data.get("wiki_url", "")).strip().rstrip("/"),
         wiki_name=str(data.get("wiki_name", "Interní Wiki / BookStack")).strip() or "Interní Wiki / BookStack",
         local_network_label=str(data.get("local_network_label", "Lokální síť")).strip() or "Lokální síť",
         local_wifi_name=str(data.get("local_wifi_name", "")).strip(),
+        local_wifi_password=str(data.get("local_wifi_password", "")),
         vpn=vpn,
     )
 
@@ -254,10 +258,12 @@ def site_config_to_dict(site: SiteConfig) -> dict[str, Any]:
         "org_name": site.org_name,
         "portal_url": site.portal_url,
         "cert_url": site.cert_url,
+        "cert_crt_url": site.cert_crt_url,
         "wiki_url": site.wiki_url,
         "wiki_name": site.wiki_name,
         "local_network_label": site.local_network_label,
         "local_wifi_name": site.local_wifi_name,
+        "local_wifi_password": site.local_wifi_password,
         "vpn": {
             "enabled": bool(site.vpn.enabled),
             "protocol": site.vpn.protocol,

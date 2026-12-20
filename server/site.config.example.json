@@ -2,10 +2,12 @@
   "org_name": "DDM P6",
   "portal_url": "https://dochazka.example.local",
   "cert_url": "http://cert.example.local",
+  "cert_crt_url": "http://cert.example.local/ca.crt",
   "wiki_url": "https://wiki.example.local",
   "wiki_name": "Interní Wiki / BookStack",
   "local_network_label": "Lokální síť",
   "local_wifi_name": "Work-WiFi",
+  "local_wifi_password": "",
   "vpn": {
     "enabled": true,
     "protocol": "WireGuard",

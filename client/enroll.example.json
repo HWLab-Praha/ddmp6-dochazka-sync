@@ -1,4 +1,7 @@
 {
+  "portal_url": "https://dochazka.example.local",
+  "local_wifi_name": "Work-WiFi",
+  "local_wifi_password": "",
   "enroll_code": "",
   "user_id": "jan_novak",
   "display_name": "Jan Novák",
