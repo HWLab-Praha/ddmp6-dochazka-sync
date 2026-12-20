@@ -27,7 +27,7 @@ Tento návod je určený **pro členy týmu DDM P6**. Nic nemusíš instalovat n
 > - **Windows (PowerShell):** `powershell -ExecutionPolicy Bypass -File .\client\setup-user.ps1 -ConfigFile .\<user_id>.enroll.json`
 > - **Linux / macOS:** `bash ./client/setup-user.sh ./<user_id>.enroll.json`
 >
-> Skript se automaticky připojí k pracovní Wi-Fi (pokud ještě nejsi připojen), na Windows nainstaluje lokální CA certifikát, provede registraci a zobrazí kód pro přihlášení k osobnímu Outlook kalendáři. Ten samý soubor můžeš i ručně nahrát na `/enroll` nebo předat AI agentovi společně s `AGENTS.md`.
+> Skript automaticky uloží a připojí pracovní Wi-Fi (pokud ještě nejsi připojen), nastaví tvůj osobní **WireGuard VPN profil s automatickým přepínáním** (na pracovní Wi-Fi se **vypne**, mimo ni se **zapne**), na Windows nainstaluje lokální CA certifikát, provede registraci a spustí přihlášení k osobnímu Outlook kalendáři. Přihlášený uživatel si svůj balíček může stáhnout i přímo na dashboardu **`<PORTAL_URL>/`** (*Můj instalační balíček*). Ten samý soubor můžeš i ručně nahrát na `/enroll` nebo předat AI agentovi společně s `AGENTS.md`.
 >
 > Případně si zkopíruj `client/enroll.example.json` (nebo stáhni šablonu přímo na `<PORTAL_URL>/enroll/template.json`), doplň své údaje a nahraj ho na `/enroll`.
 

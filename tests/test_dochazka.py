@@ -2577,3 +2577,126 @@ def test_web_pkce_auth_code_flow_fallback(tmp_path: Path, monkeypatch: pytest.Mo
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_wireguard_store_matching_and_me_self_service_isolation(tmp_path: Path) -> None:
+    import bcrypt
+    from dochazka.bundle import save_site_config_file
+    from dochazka.web_auth import WebAuthStore, parse_bookstack_tsv
+    from dochazka.wireguard import WireGuardProfile, WireGuardStore, sanitize_tunnel_name
+
+    assert sanitize_tunnel_name("Úřad VPN 2026!") == "Urad-VPN-2026"
+    assert sanitize_tunnel_name("") == "work-vpn"
+
+    wg_path = tmp_path / "data" / "wireguard_profiles.json"
+    wg_store = WireGuardStore(wg_path)
+    wg_store.save_profiles(
+        [
+            WireGuardProfile(
+                client_id="c1",
+                name="Karel",
+                email="karel@example.invalid",
+                address="198.51.100.2",
+                enabled=True,
+                tunnel_name="demo-vpn",
+                conf_text="[Interface]\nPrivateKey = FAKE_KEY_KAREL\nAddress = 198.51.100.2/24\n",
+            ),
+            WireGuardProfile(
+                client_id="c2",
+                name="Lucie",
+                email="lucie@example.invalid",
+                address="198.51.100.3",
+                enabled=True,
+                tunnel_name="demo-vpn",
+                conf_text="[Interface]\nPrivateKey = FAKE_KEY_LUCIE\nAddress = 198.51.100.3/24\n",
+            ),
+        ]
+    )
+    assert wg_store.find_for_user(email="KAREL@example.invalid").client_id == "c1"
+    assert wg_store.find_for_user(display_name="Lucie Nováková").client_id == "c2"
+
+    base_cfg = load_config(ROOT / "server" / "config.example.json")
+    site_path = tmp_path / "data" / "site_config.json"
+    auth_path = tmp_path / "data" / "auth_users.json"
+    cfg = replace(
+        base_cfg,
+        team=replace(
+            base_cfg.team,
+            users_dir=tmp_path / "data" / "users",
+            auth_users_path=auth_path,
+            site_config_path=site_path,
+            wireguard_profiles_path=wg_path,
+            enroll_code="invite-vpn",
+            login_required=True,
+            session_secret="sess-secret-vpn",
+        ),
+    )
+    save_site_config_file(
+        {
+            "org_name": "Demo",
+            "portal_url": "https://portal.example.local",
+            "local_wifi_name": "Demo-WiFi",
+            "local_wifi_password": "demo-wifi-password",
+            "vpn": {"enabled": True, "protocol": "WireGuard", "tunnel_name": "demo-vpn"},
+        },
+        site_path,
+    )
+    pw_hash = bcrypt.hashpw(b"pw123", bcrypt.gensalt(rounds=4)).decode("ascii")
+    WebAuthStore(auth_path).import_accounts(
+        parse_bookstack_tsv(
+            f"karel@example.invalid\tKarel\t{pw_hash}\t0\n"
+            f"lucie@example.invalid\tLucie\t{pw_hash}\t1\n"
+        )
+    )
+
+    server = create_server(cfg, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    try:
+        # Unauthenticated /api/me/vpn.conf and /api/me/enroll.json -> 401
+        for ep in ("/api/me/vpn.conf", "/api/me/enroll.json"):
+            with pytest.raises(urllib.error.HTTPError) as e_unauth:
+                opener.open(f"http://127.0.0.1:{port}{ep}")
+            assert e_unauth.value.code == 401
+
+        # Log in as Karel
+        with pytest.raises(urllib.error.HTTPError) as e_k:
+            opener.open(
+                urllib.request.Request(
+                    f"http://127.0.0.1:{port}/login",
+                    data=urllib.parse.urlencode({"identifier": "karel@example.invalid", "password": "pw123"}).encode("utf-8"),
+                    method="POST",
+                )
+            )
+        k_cookie = e_k.value.headers.get("Set-Cookie", "").split(";", 1)[0]
+
+        # Dashboard shows download card WITHOUT leaking PrivateKey or Wi-Fi password into HTML
+        with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/", headers={"Cookie": k_cookie})) as r_dash:
+            dash_html = r_dash.read().decode("utf-8")
+            assert "/api/me/enroll.json" in dash_html
+            assert "/api/me/vpn.conf" in dash_html
+            assert "FAKE_KEY_KAREL" not in dash_html
+            assert "FAKE_KEY_LUCIE" not in dash_html
+            assert "demo-wifi-password" not in dash_html
+
+        # Karel downloads strictly his own vpn.conf and enroll.json
+        with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/api/me/vpn.conf", headers={"Cookie": k_cookie})) as r_conf:
+            conf_text = r_conf.read().decode("utf-8")
+            assert "FAKE_KEY_KAREL" in conf_text
+            assert "FAKE_KEY_LUCIE" not in conf_text
+            assert 'filename="demo-vpn.conf"' in r_conf.headers.get("Content-Disposition", "")
+
+        with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/api/me/enroll.json", headers={"Cookie": k_cookie})) as r_enr:
+            pkg = json.loads(r_enr.read().decode("utf-8"))
+            assert pkg["vpn_tunnel_name"] == "demo-vpn"
+            assert pkg["vpn_auto_switch"] is True
+            assert "FAKE_KEY_KAREL" in pkg["vpn_client_conf"]
+            assert "FAKE_KEY_LUCIE" not in pkg["vpn_client_conf"]
+            assert pkg["local_wifi_name"] == "Demo-WiFi"
+            assert pkg["local_wifi_password"] == "demo-wifi-password"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

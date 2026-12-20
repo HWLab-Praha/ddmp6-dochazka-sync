@@ -90,11 +90,16 @@ curl -fsS http://127.0.0.1:${WEB_PORT:-8080}/healthz
 
 ## 3. Přihlášení z BookStacku, sdílený účet a společný plán směn
 
-### Import účtů z BookStacku (`bcrypt`)
+### Import účtů z BookStacku (`bcrypt`) a párování s WireGuard (`wg-easy`)
 ```bash
-# Synchronizuje e-maily, jména, role admin a bcrypt hashe ($2y$/$2b$) do ./data/auth_users.json (chmod 600)
+# 1. Synchronizuje e-maily, jména, role admin a bcrypt hashe ($2y$/$2b$) do ./data/auth_users.json (chmod 600)
 bash server/scripts/sync-bookstack-users.sh
+
+# 2. Spáruje každého uživatele z BookStacku s wg-easy (chybějícím vytvoří účet)
+#    a uloží osobní .conf profily do ./data/wireguard_profiles.json (chmod 600)
+TUNNEL_NAME=work-vpn bash server/scripts/sync-wireguard-users.sh
 ```
+Po synchronizaci má každý přihlášený uživatel na dashboardu `/` tlačítko **Stáhnout můj `.enroll.json`** (`/api/me/enroll.json` — izolováno striktně pro jeho vlastní účet) a admin může balíček vygenerovat i na `/admin/plan`.
 Nastav v `.env`:
 - `WEB_LOGIN_REQUIRED=true`
 - `WEB_SESSION_SECRET=<dlouhy-nahodny-retezec>`

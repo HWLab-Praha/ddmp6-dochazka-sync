@@ -40,6 +40,7 @@ from .reconcile import (
 from .tracker import AttendanceStore
 from .users import UserProfile, UserRegistry, build_user_config, generate_webhook_token, validate_user_id
 from .web_auth import SessionManager, WebAuthStore, parse_cookie_header
+from .wireguard import WireGuardProfile, WireGuardStore, normalize_match_key, sanitize_tunnel_name
 
 _ENROLL_STATUS_RE = re.compile(r"^/api/enroll/([^/]+)/status$")
 _ENROLL_PAGE_RE = re.compile(r"^/enroll/([^/]+)$")
@@ -464,6 +465,7 @@ def _build_user_enroll_package(
     include_site: bool = True,
     include_enroll_code: bool = True,
     include_wifi_password: bool = True,
+    wg_profile: WireGuardProfile | None = None,
 ) -> dict[str, Any]:
     package: dict[str, Any] = {
         "schema": "ddmp6-dochazka-enroll/v1",
@@ -474,10 +476,9 @@ def _build_user_enroll_package(
             "windows_script": "client/setup-user.ps1 -ConfigFile .\\<user_id>.enroll.json",
             "unix_script": "bash client/setup-user.sh ./<user_id>.enroll.json",
             "steps": [
-                "Spusť uživatelský instalační skript (client/setup-user.ps1 na Windows nebo client/setup-user.sh na Linux/macOS) — automaticky připojí pracovní Wi-Fi (pokud nejsi připojen), nainstaluje lokální CA certifikát a provede registraci.",
-                "Pokud nejsi na pracovní síti, zapni WireGuard VPN podle sekce 'vpn' (máš-li ji zde).",
+                "Spusť uživatelský instalační skript (client/setup-user.ps1 na Windows nebo client/setup-user.sh na Linux/macOS) — uloží pracovní Wi-Fi, nastaví osobní WireGuard VPN s automatickým přepínáním (VYP na pracovní Wi-Fi, ZAP mimo ni), nainstaluje lokální CA certifikát a provede registraci.",
                 "Případně nahraj tento soubor ručně na '<portal_url>/enroll' (nebo jej předej AI agentovi: POST '<portal_url>/api/enroll/import' se start_login=true).",
-                "Pokud máš auth_mode='own', potvrď zobrazený kód na https://login.microsoft.com/device (tím se připojí i osobní Outlook kalendář).",
+                "Pokud máš auth_mode='own', dokonči přihlášení k Microsoft 365 (Device Code nebo tlačítko PKCE na '/enroll/<user_id>').",
             ],
         },
         "user": user_data,
@@ -493,6 +494,10 @@ def _build_user_enroll_package(
         if include_wifi_password and sdict.get("local_wifi_password"):
             package["local_wifi_password"] = sdict["local_wifi_password"]
         package["vpn"] = sdict["vpn"]
+    if wg_profile is not None and wg_profile.conf_text.strip():
+        package["vpn_tunnel_name"] = sanitize_tunnel_name(site.vpn.tunnel_name or wg_profile.tunnel_name)
+        package["vpn_client_conf"] = wg_profile.conf_text
+        package["vpn_auto_switch"] = True
     if include_enroll_code and cfg.team.enroll_code:
         package["enroll_code"] = cfg.team.enroll_code
     return package
@@ -531,7 +536,9 @@ def create_server(
     auth_users_path = cfg.team.auth_users_path or (cfg.team.users_dir.parent / "auth_users.json")
     shared_plan_path = cfg.team.shared_plan_path or (cfg.team.users_dir.parent / "shared_ideal_week.xlsx")
     site_config_path = cfg.team.site_config_path or (cfg.team.users_dir.parent / "site_config.json")
+    wg_profiles_path = cfg.team.wireguard_profiles_path or (cfg.team.users_dir.parent / "wireguard_profiles.json")
     auth_store = WebAuthStore(auth_users_path)
+    wg_store = WireGuardStore(wg_profiles_path)
     session_secret = cfg.team.session_secret or cfg.team.enroll_code or secrets.token_hex(24)
     sessions = SessionManager(session_secret)
     bind_host = host if host is not None else cfg.team.web_host
@@ -651,6 +658,14 @@ def create_server(
                     return
                 month_param = query.get("month", [""])[0]
                 self._handle_user_shortfall_api(m_short.group(1), month_param)
+                return
+
+            if path == "/api/me/vpn.conf":
+                self._handle_my_vpn_conf()
+                return
+
+            if path == "/api/me/enroll.json":
+                self._handle_my_enroll_json()
                 return
 
             if not self._require_login_html(self.path):
@@ -938,6 +953,29 @@ def create_server(
                 if site.local_wifi_password
                 else ""
             )
+            wg_profiles = wg_store.list_profiles()
+            wg_badge_html = (
+                f"<p><span class='badge ok'>Spárováno {len(wg_profiles)} WireGuard profilů</span> (uloženo v <code>data/wireguard_profiles.json</code>)</p>"
+                if wg_profiles
+                else "<p><span class='badge warn'>Žádné spárované WireGuard profily</span> (spusť <code>server/scripts/sync-wireguard-users.sh</code>)</p>"
+            )
+            gen_vpn_chk = (
+                "<label><input type='checkbox' name='include_vpn_profile' value='1' checked> Přiložit osobní WireGuard VPN profil + auto-přepínání</label>"
+                if wg_profiles
+                else ""
+            )
+            bs_accounts = auth_store.list_accounts()
+            bs_select_html = ""
+            if bs_accounts:
+                bs_opts = ["<option value=''>-- volitelně spárovat s BookStack účtem --</option>"]
+                for acc in bs_accounts:
+                    em_esc = html.escape(acc.email)
+                    nm_esc = html.escape(f"{acc.name} ({acc.email})")
+                    bs_opts.append(f"<option value='{em_esc}'>{nm_esc}</option>")
+                bs_select_html = (
+                    "<label for='gen_bs_email'>BookStack účet (pro automatické spárování WireGuard profilu)</label>"
+                    f"<select id='gen_bs_email' name='bookstack_email'>{''.join(bs_opts)}</select>"
+                )
 
             body = (
                 f"{msg_html}{err_html}"
@@ -958,8 +996,10 @@ def create_server(
                 "<p>Vytvoří <code>&lt;user_id&gt;.enroll.json</code> s údaji o portálu, certifikátu, WireGuard VPN i nastavení uživatele. "
                 "Uživateli stačí tento soubor + návod (<code>client/README.md</code>) nebo AI agent (<code>AGENTS.md</code>). "
                 "<small class='muted'>Serverová tajemství (<code>HA_TOKEN</code>, session klíč) se nikdy neexportují.</small></p>"
+                f"{wg_badge_html}"
                 "<form method='post' action='/admin/generate-config'>"
                 f"{code_field}"
+                f"{bs_select_html}"
                 "<div class='grid'>"
                 "<div><label for='gen_uid'>Krátké ID (<code>user_id</code>)</label><input id='gen_uid' name='user_id' required pattern='[a-z0-9][a-z0-9_-]{1,31}' placeholder='jan_novak'></div>"
                 "<div><label for='gen_name'>Celé jméno</label><input id='gen_name' name='display_name' placeholder='Jan Novák'></div>"
@@ -972,6 +1012,7 @@ def create_server(
                 "<div class='checks'>"
                 "<label><input type='checkbox' name='include_site' value='1' checked> Přiložit URL portálu, certifikát a VPN nastavení</label>"
                 f"{gen_wifi_pw_chk}"
+                f"{gen_vpn_chk}"
                 f"{gen_enroll_chk}"
                 "</div>"
                 "<p style='margin-top:1rem'><button class='btn' type='submit'>Vygenerovat a stáhnout .enroll.json</button></p>"
@@ -1036,11 +1077,22 @@ def create_server(
             include_site = bool(form.get("include_site"))
             include_enroll_code = bool(form.get("include_enroll_code"))
             include_wifi_password = bool(form.get("include_wifi_password"))
+            include_vpn_profile = bool(form.get("include_vpn_profile"))
+            bookstack_email = gfield("bookstack_email")
             site = self._site_config()
+
+            wg_profile = None
+            if include_vpn_profile:
+                wg_profile = wg_store.find_for_user(
+                    email=bookstack_email,
+                    display_name=gfield("display_name"),
+                    user_id=user_id,
+                )
 
             user_data: dict[str, Any] = {
                 "user_id": user_id,
                 "display_name": gfield("display_name"),
+                "email": bookstack_email,
                 "worksheet_name": worksheet_name,
                 "source": source,
                 "ha_entity_id": ha_entity,
@@ -1058,6 +1110,7 @@ def create_server(
                 include_site=include_site,
                 include_enroll_code=include_enroll_code,
                 include_wifi_password=include_wifi_password,
+                wg_profile=wg_profile,
             )
             payload = (json.dumps(package, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
             self._send_bytes(
@@ -1065,6 +1118,110 @@ def create_server(
                 "application/json; charset=utf-8",
                 payload,
                 extra_headers={"Content-Disposition": f'attachment; filename="{user_id}.enroll.json"'},
+            )
+
+        def _find_my_wg_profile(self, sess: dict[str, Any] | None) -> WireGuardProfile | None:
+            if sess is None:
+                return None
+            return wg_store.find_for_user(
+                email=str(sess.get("email") or ""),
+                display_name=str(sess.get("name") or ""),
+            )
+
+        def _handle_my_vpn_conf(self) -> None:
+            sess = self._current_session()
+            if sess is None:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "authentication required"})
+                return
+            wg_prof = self._find_my_wg_profile(sess)
+            if wg_prof is None or not wg_prof.conf_text.strip():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "no wireguard profile mapped for this account"})
+                return
+            site = self._site_config()
+            tunnel = sanitize_tunnel_name(site.vpn.tunnel_name or wg_prof.tunnel_name)
+            payload = (wg_prof.conf_text.strip() + "\n").encode("utf-8")
+            self._send_bytes(
+                HTTPStatus.OK,
+                "text/plain; charset=utf-8",
+                payload,
+                extra_headers={"Content-Disposition": f'attachment; filename="{tunnel}.conf"'},
+            )
+
+        def _handle_my_enroll_json(self) -> None:
+            sess = self._current_session()
+            if sess is None:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "authentication required"})
+                return
+            sess_email = str(sess.get("email") or "").strip().lower()
+            sess_name = str(sess.get("name") or "").strip()
+            wg_prof = self._find_my_wg_profile(sess)
+
+            # Match existing attendance profile strictly to the signed-in user
+            matched_user: UserProfile | None = None
+            name_key = normalize_match_key(sess_name)
+            local_key = normalize_match_key(sess_email.split("@", 1)[0]) if "@" in sess_email else ""
+            for u in registry.list_users():
+                if sess_email and u.email and u.email.lower() == sess_email:
+                    matched_user = u
+                    break
+                u_key = normalize_match_key(u.display_name)
+                if name_key and (u_key == name_key or (u_key and u_key.split()[0] == name_key.split()[0])):
+                    matched_user = u
+                    break
+                if local_key and normalize_match_key(u.user_id) == local_key:
+                    matched_user = u
+                    break
+
+            if matched_user is not None:
+                uid = matched_user.user_id
+                user_data: dict[str, Any] = {
+                    "user_id": matched_user.user_id,
+                    "display_name": matched_user.display_name or sess_name,
+                    "email": matched_user.email or sess_email,
+                    "worksheet_name": matched_user.worksheet_name,
+                    "source": matched_user.source,
+                    "ha_entity_id": matched_user.ha_entity_id,
+                    "ha_active_states": list(matched_user.ha_active_states),
+                    "wifi_ssids": list(matched_user.wifi_ssids),
+                    "auth_mode": matched_user.auth_mode,
+                    "bonus_hours": matched_user.bonus_hours,
+                    "max_hours_per_day": matched_user.max_hours_per_day,
+                }
+            else:
+                raw_slug = re.sub(r"[^a-z0-9_-]+", "_", local_key or name_key or "user").strip("_") or "user"
+                uid = raw_slug[:32]
+                default_src = cfg.team.allowed_sources[0] if cfg.team.allowed_sources else "home_assistant"
+                user_data = {
+                    "user_id": uid,
+                    "display_name": sess_name,
+                    "email": sess_email,
+                    "worksheet_name": "",
+                    "source": default_src,
+                    "ha_entity_id": "",
+                    "ha_active_states": list(cfg.presence.ha_active_states),
+                    "wifi_ssids": list(cfg.wifi.ssids),
+                    "auth_mode": "shared" if cfg.team.shared_auth_user_id else "own",
+                    "bonus_hours": cfg.hours.bonus_hours,
+                    "max_hours_per_day": cfg.hours.max_hours_per_day,
+                }
+
+            site = self._site_config()
+            package = _build_user_enroll_package(
+                cfg,
+                site,
+                user_data,
+                tz_name=cfg.scheduler.timezone,
+                include_site=True,
+                include_enroll_code=True,
+                include_wifi_password=True,
+                wg_profile=wg_prof,
+            )
+            payload = (json.dumps(package, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            self._send_bytes(
+                HTTPStatus.OK,
+                "application/json; charset=utf-8",
+                payload,
+                extra_headers={"Content-Disposition": f'attachment; filename="{uid}.enroll.json"'},
             )
 
         def _handle_admin_site_submit(self) -> None:
@@ -1362,8 +1519,28 @@ def create_server(
                 net_label += f" · {html.escape(site.vpn.protocol or 'VPN')}"
             conn_card = _build_connection_card(site)
 
+            my_bundle_card = ""
+            sess = self._current_session()
+            my_wg = self._find_my_wg_profile(sess)
+            if sess is not None and my_wg is not None:
+                wg_addr = html.escape(my_wg.address or "—")
+                my_bundle_card = (
+                    "<div class='card' style='border-color:#0d6efd'>"
+                    "<h2>🔐 Můj instalační balíček (Wi-Fi + auto-VPN)</h2>"
+                    f"<p>Tvůj osobní WireGuard účet (<strong>{html.escape(my_wg.name)}</strong>, IP <code>{wg_addr}</code>) je spárovaný. "
+                    "Balíček obsahuje pracovní Wi-Fi, certifikát i automatické přepínání VPN (VYP v práci, ZAP mimo práci).</p>"
+                    "<p style='display:flex;gap:0.5rem;flex-wrap:wrap'>"
+                    "<a class='btn' href='/api/me/enroll.json'>⬇️ Stáhnout můj .enroll.json</a>"
+                    "<a class='btn secondary' href='/api/me/vpn.conf'>⬇️ Stáhnout jen WireGuard (.conf)</a>"
+                    "</p>"
+                    "<p><small class='muted'>Windows: <code>powershell -ExecutionPolicy Bypass -File .\\client\\setup-user.ps1 -ConfigFile .\\*.enroll.json</code><br>"
+                    "Linux / macOS: <code>bash ./client/setup-user.sh ./*.enroll.json</code></small></p>"
+                    "</div>"
+                )
+
             body = (
                 f"{notice}"
+                f"{my_bundle_card}"
                 f"{quick_log_card}"
                 f"{alert_card}"
                 "<div class='card'>"

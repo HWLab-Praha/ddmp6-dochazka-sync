@@ -43,8 +43,8 @@ ddmp6-dochazka-sync/
 │   └── src/dochazka/                   # Modulární Python backend
 ├── client/                             # Klientská část (návody pro tým)
 │   ├── README.md                       # Krok-za-krokem návod jak se enrollnout (LAN / VPN / JSON)
-│   ├── setup-user.ps1                  # Windows auto-setup (Wi-Fi + CA cert + enroll + M365)
-│   ├── setup-user.sh                   # Linux/macOS auto-setup (Wi-Fi + enroll + M365)
+│   ├── setup-user.ps1                  # Windows auto-setup (Wi-Fi + auto-VPN + CA cert + enroll)
+│   ├── setup-user.sh                   # Linux/macOS auto-setup (Wi-Fi + auto-VPN + enroll)
 │   ├── enroll.example.json             # Šablona pro registraci konfiguračním souborem
 │   ├── ideal_week.example.json         # Vzor plánu pracovní doby („ideální týden“)
 │   ├── mobile/                         # Webhook návody pro iOS a Android

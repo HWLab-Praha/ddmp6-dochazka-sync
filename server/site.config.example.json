@@ -11,6 +11,7 @@
   "vpn": {
     "enabled": true,
     "protocol": "WireGuard",
+    "tunnel_name": "work-vpn",
     "title": "Připojení z domova přes VPN (WireGuard)",
     "summary": "WireGuard VPN umožní z domova nebo z cest bezpečně otevřít docházku i interní služby. Běžný internet přes VPN nejde (split-tunnel).",
     "contact": "Požádej správce sítě o osobní .conf soubor (pro PC) nebo QR kód (pro mobil).",

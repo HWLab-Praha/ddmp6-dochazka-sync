@@ -2,15 +2,17 @@
 set -euo pipefail
 
 SKIP_WIFI=0
+SKIP_VPN=0
 NO_LOGIN=0
 CONFIG_FILE=""
 
 for arg in "$@"; do
   case "$arg" in
     --skip-wifi) SKIP_WIFI=1 ;;
+    --skip-vpn) SKIP_VPN=1 ;;
     --no-login) NO_LOGIN=1 ;;
     -h|--help)
-      echo "Použití: $0 <cesta-k-enroll.json> [--skip-wifi] [--no-login]"
+      echo "Použití: $0 <cesta-k-enroll.json> [--skip-wifi] [--skip-vpn] [--no-login]"
       exit 0
       ;;
     *)
@@ -40,9 +42,80 @@ print("" if val is None else val)
 
 WIFI_SSID="$(read_json_field local_wifi_name)"
 WIFI_PASS="$(read_json_field local_wifi_password)"
+VPN_CONF="$(read_json_field vpn_client_conf)"
+VPN_TUNNEL="$(read_json_field vpn_tunnel_name)"
+[ -n "$VPN_TUNNEL" ] || VPN_TUNNEL="work-vpn"
+VPN_AUTO="$(read_json_field vpn_auto_switch)"
 PORTAL_URL="$(read_json_field portal_url)"
 PORTAL_URL="${PORTAL_URL%/}"
 ENROLL_CODE="$(read_json_field enroll_code)"
+
+setup_vpn() {
+  [ -n "$VPN_CONF" ] || return 0
+  local safe_tunnel
+  safe_tunnel="$(printf '%s' "$VPN_TUNNEL" | tr -cd 'A-Za-z0-9_-' | cut -c1-32)"
+  [ -n "$safe_tunnel" ] || safe_tunnel="work-vpn"
+
+  local cfg_dir="$HOME/.config/dochazka-sync"
+  local conf_path="$cfg_dir/${safe_tunnel}.conf"
+  mkdir -p "$cfg_dir"
+  chmod 700 "$cfg_dir"
+  umask 077
+  printf '%s\n' "$VPN_CONF" > "$conf_path"
+  chmod 600 "$conf_path"
+  echo "[VPN] Osobní WireGuard profil uložen do $conf_path (chmod 600)."
+
+  if command -v nmcli >/dev/null 2>&1; then
+    if nmcli -t -f NAME con show 2>/dev/null | grep -Fxq "$safe_tunnel"; then
+      nmcli con delete "$safe_tunnel" >/dev/null 2>&1 || true
+    fi
+    nmcli connection import type wireguard file "$conf_path" >/dev/null
+    nmcli connection modify "$safe_tunnel" connection.autoconnect no >/dev/null
+    echo "[VPN] Profil '$safe_tunnel' naimportován do NetworkManageru."
+
+    if [ "$VPN_AUTO" = "True" ] || [ "$VPN_AUTO" = "true" ]; then
+      if [ -n "$WIFI_SSID" ]; then
+        local disp_file="/etc/NetworkManager/dispatcher.d/99-dochazka-vpn-auto"
+        local disp_tmp
+        disp_tmp="$(mktemp)"
+        cat > "$disp_tmp" <<DISPEOF
+#!/usr/bin/env bash
+# Auto-toggle WireGuard VPN: OFF on work Wi-Fi, ON on other networks
+WORK_SSID=$(printf '%q' "$WIFI_SSID")
+VPN_CONN=$(printf '%q' "$safe_tunnel")
+EVENT="\${2:-}"
+case "\$EVENT" in
+  up|down|connectivity-change) ;;
+  *) exit 0 ;;
+esac
+CUR_SSID="\$(nmcli -t -f ACTIVE,SSID dev wifi 2>/dev/null | awk -F: '\$1=="yes"{print \$2; exit}' || true)"
+if [ "\$CUR_SSID" = "\$WORK_SSID" ]; then
+  nmcli con down "\$VPN_CONN" >/dev/null 2>&1 || true
+else
+  HAS_NET="\$(nmcli -t -f TYPE,STATE dev 2>/dev/null | grep -E '^(wifi|ethernet):connected\$' || true)"
+  if [ -n "\$HAS_NET" ]; then
+    nmcli con up "\$VPN_CONN" >/dev/null 2>&1 || true
+  fi
+fi
+DISPEOF
+        if [ "$(id -u)" -eq 0 ]; then
+          install -m 755 "$disp_tmp" "$disp_file"
+          "$disp_file" lo connectivity-change || true
+          echo "[VPN] Auto-přepínání VPN nainstalováno ($disp_file)."
+        elif command -v sudo >/dev/null 2>&1; then
+          sudo install -m 755 "$disp_tmp" "$disp_file"
+          sudo "$disp_file" lo connectivity-change || true
+          echo "[VPN] Auto-přepínání VPN nainstalováno ($disp_file)."
+        else
+          echo "[VPN] Pro zapnutí auto-přepínání spusť jako root: install -m 755 $disp_tmp $disp_file" >&2
+        fi
+        rm -f "$disp_tmp"
+      fi
+    fi
+  elif [ "$(uname -s)" = "Darwin" ]; then
+    echo "[VPN] macOS: naimportuj $conf_path do aplikace WireGuard a zapni 'On-Demand' (Wi-Fi except '$WIFI_SSID')."
+  fi
+}
 
 connect_wifi() {
   [ -n "$WIFI_SSID" ] || return 0
@@ -83,6 +156,10 @@ connect_wifi() {
 
 if [ "$SKIP_WIFI" -eq 0 ] && [ -n "$WIFI_SSID" ]; then
   connect_wifi
+fi
+
+if [ "$SKIP_VPN" -eq 0 ] && [ -n "$VPN_CONF" ]; then
+  setup_vpn
 fi
 
 if [ -n "$PORTAL_URL" ]; then

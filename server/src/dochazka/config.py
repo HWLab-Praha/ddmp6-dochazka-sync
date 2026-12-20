@@ -100,6 +100,7 @@ class StorageConfig:
 class VpnConfig:
     enabled: bool = False
     protocol: str = "WireGuard"
+    tunnel_name: str = "work-vpn"
     title: str = "Připojení z domova přes VPN (WireGuard)"
     summary: str = ""
     contact: str = ""
@@ -140,6 +141,7 @@ class TeamConfig:
     auth_users_path: Path | None = None
     shared_plan_path: Path | None = None
     site_config_path: Path | None = None
+    wireguard_profiles_path: Path | None = None
 
 
 @dataclass
@@ -227,6 +229,7 @@ def parse_site_config(raw: dict[str, Any]) -> SiteConfig:
     vpn = VpnConfig(
         enabled=_parse_bool(vpn_raw.get("enabled", False), default=False),
         protocol=str(vpn_raw.get("protocol", "WireGuard")).strip() or "WireGuard",
+        tunnel_name=str(vpn_raw.get("tunnel_name", "work-vpn")).strip() or "work-vpn",
         title=str(vpn_raw.get("title", "Připojení z domova přes VPN (WireGuard)")).strip()
         or "Připojení z domova přes VPN (WireGuard)",
         summary=str(vpn_raw.get("summary", "")).strip(),
@@ -267,6 +270,7 @@ def site_config_to_dict(site: SiteConfig) -> dict[str, Any]:
         "vpn": {
             "enabled": bool(site.vpn.enabled),
             "protocol": site.vpn.protocol,
+            "tunnel_name": site.vpn.tunnel_name,
             "title": site.vpn.title,
             "summary": site.vpn.summary,
             "contact": site.vpn.contact,
@@ -463,6 +467,13 @@ def load_config(path: Path) -> AppConfig:
         root_dir,
         _env_str("SITE_CONFIG_PATH", str(team_raw.get("site_config_path", str(users_dir_path.parent / "site_config.json")))),
     )
+    wireguard_profiles_path = _resolve_path(
+        root_dir,
+        _env_str(
+            "WIREGUARD_PROFILES_PATH",
+            str(team_raw.get("wireguard_profiles_path", str(users_dir_path.parent / "wireguard_profiles.json"))),
+        ),
+    )
 
     return AppConfig(
         root_dir=root_dir,
@@ -536,6 +547,7 @@ def load_config(path: Path) -> AppConfig:
             auth_users_path=auth_users_path,
             shared_plan_path=shared_plan_path,
             site_config_path=site_config_path,
+            wireguard_profiles_path=wireguard_profiles_path,
         ),
         presence=PresenceConfig(
             lan_enabled=_parse_bool(
