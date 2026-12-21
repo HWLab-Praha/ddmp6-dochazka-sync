@@ -3996,7 +3996,6 @@ def test_hidden_admin_and_hpp_dpp_split(tmp_path: Path) -> None:
     wg_store.save_profiles(
         [
             WireGuardProfile(client_id="w1", name="Jan Novak", email="jan.novak@example.invalid", address="198.51.100.20", enabled=True, conf_text="[Interface]\nPrivateKey = k1\n"),
-            WireGuardProfile(client_id="w2", name="Eva Externi", email="eva.externi@example.invalid", address="198.51.100.21", enabled=True, conf_text="[Interface]\nPrivateKey = k2\n"),
         ]
     )
 
@@ -4050,6 +4049,7 @@ def test_hidden_admin_and_hpp_dpp_split(tmp_path: Path) -> None:
     assert matrix["summary"]["bookstack_total"] == 2
     assert matrix["summary"]["hpp_total"] == 1
     assert matrix["summary"]["dpp_total"] == 1
+    assert matrix["summary"]["hpp_wg_paired"] == 1
     assert all(r["email"] != "admin@admin.com" for r in matrix["rows"])
 
     server = create_server(cfg, host="127.0.0.1", port=0)
@@ -4080,6 +4080,7 @@ def test_hidden_admin_and_hpp_dpp_split(tmp_path: Path) -> None:
         assert "jan.novak@example.invalid" in hpp_part
         assert "eva.externi@example.invalid" in dpp_part
         assert "DPP · mimo HPP výkaz" in dpp_part
+        assert "Bez VPN" in dpp_part
         assert "Chybí" not in dpp_part.split("</table>", 1)[0]
 
         # 2. Dashboard separates DPP into #dpp-team and excludes DPP from #quick-log and shortfall JS

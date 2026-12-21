@@ -1828,14 +1828,14 @@ def create_server(
             s = matrix["summary"]
 
             wg_sub = (
-                f"aktivních {s['wg_active']} / {s['wg_paired']}"
+                f"aktivních {s['hpp_wg_active']} / {s['hpp_wg_paired']}"
                 if s.get("wg_status_known")
                 else f"celkem {s['wg_total']} profilů"
             )
             stats_html = (
                 "<div class='stats'>"
                 f"<div class='stat'><small class='muted'>Zaměstnanci</small><div class='num'>{s['bookstack_total']}</div><small class='muted'>{s['hpp_total']} HPP · {s['dpp_total']} DPP</small></div>"
-                f"<div class='stat'><small class='muted'>WireGuard VPN</small><div class='num'>{s['wg_paired']} / {s['bookstack_total']}</div><small class='muted'>{wg_sub}</small></div>"
+                f"<div class='stat'><small class='muted'>WireGuard VPN (HPP)</small><div class='num'>{s['hpp_wg_paired']} / {s['hpp_total']}</div><small class='muted'>{wg_sub}</small></div>"
                 f"<div class='stat'><small class='muted'>Docházka (HPP)</small><div class='num'>{s['hpp_enrolled']} / {s['hpp_total']}</div><small class='muted'>zaregistrováno</small></div>"
                 f"<div class='stat'><small class='muted'>Microsoft 365 (HPP)</small><div class='num'>{s['hpp_m365_connected']} / {s['hpp_enrolled']}</div><small class='muted'>napojeno</small></div>"
                 f"<div class='stat'><small class='muted'>Plán směn (HPP)</small><div class='num'>{s['hpp_plan_paired']} / {s['hpp_total']}</div><small class='muted'>{s['plan_sheets_total']} listů</small></div>"
@@ -1875,7 +1875,7 @@ def create_server(
                         wg_cls, wg_lbl = "ok", "OK"
                     wg_cell = f"<span class='badge {wg_cls}'>{wg_lbl}</span><br><small class='muted'><code>{html.escape(wg['address'])}</code> ({html.escape(wg['name'])})</small>"
                 else:
-                    wg_cell = "<span class='badge warn'>Chybí</span>"
+                    wg_cell = "<span class='badge'>Bez VPN</span>" if emp_type == "dpp" else "<span class='badge warn'>Chybí</span>"
 
                 u = row["user"]
                 if emp_type == "dpp":
@@ -2047,7 +2047,7 @@ def create_server(
                 "</div></div>"
                 "<div id='accounts-dpp' class='card'>"
                 f"<h2>DPP zaměstnanci – mimo HPP výkaz ({s['dpp_total']})</h2>"
-                "<p style='margin-top:0'><small class='muted'>U DPP jsou v Infranetu dostupné účty a VPN; HPP výkaz, plán směn i upozornění na chybějící hodiny jsou vypnuté.</small></p>"
+                "<p style='margin-top:0'><small class='muted'>U DPP jsou v Infranetu jen účty; HPP výkaz, plán směn i VPN jsou vypnuté.</small></p>"
                 "<div class='table-wrap'>"
                 "<table><thead><tr><th>Uživatel (BookStack)</th><th>WireGuard VPN</th><th>Režim</th><th>Akce</th></tr></thead>"
                 f"<tbody>{''.join(dpp_rows_html) if dpp_rows_html else '<tr><td colspan=\"4\">Žádní DPP zaměstnanci.</td></tr>'}</tbody></table>"

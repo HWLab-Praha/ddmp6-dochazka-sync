@@ -66,26 +66,15 @@ def iso_from_ts(ts: int) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).replace(microsecond=0).isoformat()
 
 merged_peers: dict[str, dict] = {}
+prev_norm: dict[str, dict] = {}
 
-# Copy previous peers monotonically first
 for raw_ip, info in prev_peers.items():
     if not isinstance(info, dict):
         continue
     ip = norm_ip(str(raw_ip))
     if not ip:
         continue
-    prev_hs = to_int(str(info.get("latest_handshake", 0)))
-    prev_rx = to_int(str(info.get("transfer_rx", 0)))
-    prev_tx = to_int(str(info.get("transfer_tx", 0)))
-    prev_conn = bool(info.get("has_connected") or prev_hs > 0 or prev_rx > 0 or prev_tx > 0)
-    merged_peers[ip] = {
-        "latest_handshake": prev_hs,
-        "transfer_rx": prev_rx,
-        "transfer_tx": prev_tx,
-        "has_connected": prev_conn,
-        "connected_now": False,
-        "last_seen_at": str(info.get("last_seen_at") or iso_from_ts(prev_hs)),
-    }
+    prev_norm[ip] = info
 
 dump_text = os.environ.get("DUMP_OUT", "")
 lines = [ln for ln in dump_text.splitlines() if ln.strip()]
@@ -93,6 +82,8 @@ lines = [ln for ln in dump_text.splitlines() if ln.strip()]
 # Skip interface header line (4 columns) and parse peer rows (8 columns):
 # 0:public_key 1:preshared_key 2:endpoint 3:allowed_ips 4:latest_handshake 5:rx 6:tx 7:keepalive
 # Only indices 3, 4, 5, 6 are read.
+# Only currently active peers in `wg show` are written so deleted peers are pruned cleanly,
+# while remaining peers preserve has_connected / latest_handshake monotonically across restarts.
 for line in lines[1:]:
     cols = line.split("\t")
     if len(cols) < 7:
@@ -107,11 +98,11 @@ for line in lines[1:]:
         # Focus on IPv4 tunnel addresses (skip IPv6 if present unless sole address)
         if ":" in ip and len(ips) > 1:
             continue
-        prev = merged_peers.get(ip, {})
+        prev = prev_norm.get(ip, {})
         prev_hs = to_int(str(prev.get("latest_handshake", 0)))
         prev_rx = to_int(str(prev.get("transfer_rx", 0)))
         prev_tx = to_int(str(prev.get("transfer_tx", 0)))
-        prev_conn = bool(prev.get("has_connected", False))
+        prev_conn = bool(prev.get("has_connected", False) or prev_hs > 0 or prev_rx > 0 or prev_tx > 0)
 
         latest_hs = max(cur_hs, prev_hs)
         has_connected = bool(prev_conn or cur_hs > 0 or cur_rx > 0 or cur_tx > 0)

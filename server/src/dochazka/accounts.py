@@ -345,6 +345,8 @@ def build_accounts_matrix(
     hpp_enrolled = 0
     hpp_m365_connected = 0
     hpp_plan_paired = 0
+    hpp_wg_paired = 0
+    hpp_wg_active = 0
 
     for acc in bs_accounts:
         wg: WireGuardProfile | None = wg_store.find_for_user(
@@ -405,6 +407,10 @@ def build_accounts_matrix(
             dpp_total += 1
         else:
             hpp_total += 1
+            if wg is not None:
+                hpp_wg_paired += 1
+                if wg_st is not None and wg_st.has_connected:
+                    hpp_wg_active += 1
             if u is not None:
                 hpp_enrolled += 1
             if m365 in ("own_ok", "shared_ok"):
@@ -505,6 +511,8 @@ def build_accounts_matrix(
             "hpp_enrolled": hpp_enrolled,
             "hpp_m365_connected": hpp_m365_connected,
             "hpp_plan_paired": hpp_plan_paired,
+            "hpp_wg_paired": hpp_wg_paired,
+            "hpp_wg_active": hpp_wg_active,
             "hidden_accounts": hidden_count,
         },
     }
