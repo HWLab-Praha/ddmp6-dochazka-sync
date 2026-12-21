@@ -11,6 +11,30 @@ from .web_auth import AuthAccount, WebAuthStore
 from .wireguard import WireGuardProfile, WireGuardStore, normalize_match_key
 
 
+def _emails_compatible(email_a: str, email_b: str) -> bool:
+    """Return True if emails are identical, share the exact normalized local-part (e.g. org.cz vs org.eu), or one is empty."""
+    a = (email_a or "").strip().lower()
+    b = (email_b or "").strip().lower()
+    if not a or not b or a == b:
+        return True
+    if "@" in a and "@" in b:
+        local_a = normalize_match_key(a.split("@", 1)[0])
+        local_b = normalize_match_key(b.split("@", 1)[0])
+        if local_a and local_a == local_b:
+            return True
+    return False
+
+
+def _emails_same_local(email_a: str, email_b: str) -> bool:
+    a = (email_a or "").strip().lower()
+    b = (email_b or "").strip().lower()
+    if not a or not b or "@" not in a or "@" not in b:
+        return False
+    local_a = normalize_match_key(a.split("@", 1)[0])
+    local_b = normalize_match_key(b.split("@", 1)[0])
+    return bool(local_a and local_a == local_b)
+
+
 def _surname_token(account: AuthAccount) -> str:
     email_norm = account.email.strip().lower()
     if "@" in email_norm:
@@ -79,8 +103,7 @@ def _match_attendance_user(
     eligible = [
         u
         for u in users
-        if u.user_id not in used
-        and not (email_norm and u.email and u.email.strip().lower() != email_norm)
+        if u.user_id not in used and _emails_compatible(email_norm, u.email)
     ]
 
     # 1. Exact email match
@@ -89,18 +112,24 @@ def _match_attendance_user(
             if u.email and u.email.strip().lower() == email_norm:
                 return u
 
-    # 2. Exact full display name match (only when user has no conflicting email)
-    if name_key and len(name_key.split()) >= 2:
+    # 2. Same normalized email local-part across org domains (e.g. first.last@org.cz <-> first.last@org.eu)
+    if email_norm and "@" in email_norm:
         for u in eligible:
-            if not u.email and normalize_match_key(u.display_name) == name_key:
+            if u.email and _emails_same_local(email_norm, u.email):
                 return u
 
-    # 3. Exact full local slug match (e.g. jan_novak)
+    # 3. Exact full display name match (when emails are compatible)
+    if name_key and len(name_key.split()) >= 2:
+        for u in eligible:
+            if normalize_match_key(u.display_name) == name_key:
+                return u
+
+    # 4. Exact full local slug match (e.g. jan_novak)
     for u in eligible:
         if normalize_match_key(u.user_id) == local_slug:
             return u
 
-    # 4. Unique surname user_id match (never match shared surnames!)
+    # 5. Unique surname user_id match (never match shared surnames!)
     if surname and surname not in dup:
         for u in eligible:
             if normalize_match_key(u.user_id) == surname:

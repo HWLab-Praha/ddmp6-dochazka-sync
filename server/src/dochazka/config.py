@@ -158,6 +158,7 @@ class VpnConfig:
     wiki_url: str = ""
     download_url: str = "https://www.wireguard.com/install/"
     split_tunnel: bool = True
+    subnet_cidr: str = ""
     local_wifi_note: str = ""
     steps_windows: list[str] = field(default_factory=list)
     steps_linux: list[str] = field(default_factory=list)
@@ -202,6 +203,7 @@ class SiteConfig:
     cert: CertPortalConfig = field(default_factory=CertPortalConfig)
     services: list[ServiceLink] = field(default_factory=list)
     brand_logo_filename: str = ""
+    brand_logo_dark_filename: str = ""
 
 
 @dataclass
@@ -315,6 +317,7 @@ def parse_site_config(raw: dict[str, Any]) -> SiteConfig:
         wiki_url=str(vpn_raw.get("wiki_url", "")).strip(),
         download_url=str(vpn_raw.get("download_url", "https://www.wireguard.com/install/")).strip(),
         split_tunnel=_parse_bool(vpn_raw.get("split_tunnel", True), default=True),
+        subnet_cidr=str(vpn_raw.get("subnet_cidr", "")).strip(),
         local_wifi_note=str(vpn_raw.get("local_wifi_note", "")).strip(),
         steps_windows=_clean_str_list(vpn_raw.get("steps_windows")),
         steps_linux=_clean_str_list(vpn_raw.get("steps_linux")),
@@ -364,6 +367,7 @@ def parse_site_config(raw: dict[str, Any]) -> SiteConfig:
         cert=cert_cfg,
         services=services,
         brand_logo_filename=str(data.get("brand_logo_filename", "")).strip(),
+        brand_logo_dark_filename=str(data.get("brand_logo_dark_filename", "")).strip(),
     )
 
 
@@ -389,6 +393,7 @@ def site_config_to_dict(site: SiteConfig) -> dict[str, Any]:
             "wiki_url": site.vpn.wiki_url,
             "download_url": site.vpn.download_url,
             "split_tunnel": bool(site.vpn.split_tunnel),
+            "subnet_cidr": site.vpn.subnet_cidr,
             "local_wifi_note": site.vpn.local_wifi_note,
             "steps_windows": list(site.vpn.steps_windows),
             "steps_linux": list(site.vpn.steps_linux),
@@ -412,6 +417,7 @@ def site_config_to_dict(site: SiteConfig) -> dict[str, Any]:
             for s in site.services
         ],
         "brand_logo_filename": site.brand_logo_filename,
+        "brand_logo_dark_filename": site.brand_logo_dark_filename,
     }
 
 

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import base64
 import email.parser
 import email.policy
 import hmac
 import html
+import ipaddress
 import json
 import os
 import re
@@ -16,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from .accounts import build_accounts_matrix
+from .accounts import _emails_compatible, _emails_same_local, build_accounts_matrix
 from .bundle import enroll_users_from_payload, save_site_config_file
 from .config import (
     VALID_SOURCES,
@@ -379,6 +381,285 @@ class DeviceFlowManager:
                 }
 
 
+def _render_logo_picture(logo_url: str, logo_dark_url: str, css_class: str = "brand-logo", alt: str = "HWLab") -> str:
+    if not logo_url and not logo_dark_url:
+        return ""
+    l_esc = html.escape(logo_url or logo_dark_url)
+    alt_esc = html.escape(alt)
+    if logo_dark_url:
+        d_esc = html.escape(logo_dark_url)
+        return (
+            f"<picture><source srcset='{d_esc}' media='(prefers-color-scheme: dark)'>"
+            f"<img class='{css_class}' src='{l_esc}' alt='{alt_esc}'></picture>"
+        )
+    return f"<img class='{css_class}' src='{l_esc}' alt='{alt_esc}'>"
+
+
+def _build_windows_vpn_installer_cmd(
+    *,
+    tunnel_name: str,
+    conf_text: str,
+    wifi_ssid: str = "",
+    wifi_password: str = "",
+    cert_crt_url: str = "",
+    download_url: str = "https://www.wireguard.com/install/",
+) -> bytes:
+    """Build a self-elevating Windows .cmd installer with embedded WG conf (base64), CA cert, Wi-Fi, and auto-toggle."""
+    safe_tunnel = sanitize_tunnel_name(tunnel_name)
+    conf_b64 = base64.b64encode((conf_text.strip() + "\n").encode("utf-8")).decode("ascii")
+    ssid_b64 = base64.b64encode(wifi_ssid.encode("utf-8")).decode("ascii")
+    pw_b64 = base64.b64encode(wifi_password.encode("utf-8")).decode("ascii")
+    cert_b64 = base64.b64encode(cert_crt_url.encode("utf-8")).decode("ascii")
+    dl_b64 = base64.b64encode((download_url or "https://www.wireguard.com/install/").encode("utf-8")).decode("ascii")
+
+    ps_script = f"""$ErrorActionPreference = 'Stop'
+$tunnel = '{safe_tunnel}'
+$confText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{conf_b64}'))
+$wifiSsid = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{ssid_b64}'))
+$wifiPass = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{pw_b64}'))
+$certUrl = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{cert_b64}'))
+$dlUrl = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{dl_b64}'))
+
+$dir = Join-Path $env:ProgramData 'Infranet-VPN'
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+$confPath = Join-Path $dir "$tunnel.conf"
+$togglePath = Join-Path $dir 'vpn-auto-toggle.ps1'
+
+Write-Host "=== Aktivace VPN ($tunnel) ===" -ForegroundColor Cyan
+
+# 1. Pracovni Wi-Fi profil (volitelne)
+if ($wifiSsid -and $wifiPass) {{
+  try {{
+    $ssidEsc = [Security.SecurityElement]::Escape($wifiSsid)
+    $pwEsc = [Security.SecurityElement]::Escape($wifiPass)
+    $ssidHex = ([Text.Encoding]::UTF8.GetBytes($wifiSsid) | ForEach-Object {{ $_.ToString('X2') }}) -join ''
+    $xml = @"
+<?xml version="1.0"?>
+<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
+  <name>$ssidEsc</name>
+  <SSIDConfig><SSID><hex>$ssidHex</hex><name>$ssidEsc</name></SSID></SSIDConfig>
+  <connectionType>ESS</connectionType><connectionMode>auto</connectionMode>
+  <MSM><security><authEncryption><authentication>WPA2PSK</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption><sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>$pwEsc</keyMaterial></sharedKey></security></MSM>
+</WLANProfile>
+"@
+    $wlanTmp = Join-Path $env:TEMP "infranet-wlan-$tunnel.xml"
+    [IO.File]::WriteAllText($wlanTmp, $xml, [Text.Encoding]::UTF8)
+    & netsh wlan add profile filename="$wlanTmp" user=all | Out-Null
+    [IO.File]::Delete($wlanTmp)
+    Write-Host "[OK] Wi-Fi profil '$wifiSsid' ulozen." -ForegroundColor Green
+  }} catch {{
+    Write-Host "[WARN] Wi-Fi profil se nepodarilo ulozit: $_" -ForegroundColor Yellow
+  }}
+}}
+
+# 2. Lokalni CA certifikat (volitelne)
+if ($certUrl -match '^https?://') {{
+  try {{
+    $certTmp = Join-Path $env:TEMP "infranet-ca-$tunnel.crt"
+    & curl.exe -fsSL "$certUrl" -o "$certTmp"
+    if (Test-Path $certTmp) {{
+      Import-Certificate -FilePath $certTmp -CertStoreLocation 'Cert:\\LocalMachine\\Root' | Out-Null
+      [IO.File]::Delete($certTmp)
+      Write-Host "[OK] Lokalni CA certifikat nainstalovan." -ForegroundColor Green
+    }}
+  }} catch {{
+    Write-Host "[WARN] Certifikat se nepodarilo stahnout: $_" -ForegroundColor Yellow
+  }}
+}}
+
+# 3. WireGuard klient
+$wgExe = Join-Path $env:ProgramFiles 'WireGuard\\wireguard.exe'
+if (-not (Test-Path $wgExe)) {{
+  Write-Host "[INFO] Instaluji WireGuard pres winget..." -ForegroundColor Cyan
+  if (Get-Command winget -ErrorAction SilentlyContinue) {{
+    & winget install --id WireGuard.WireGuard -e --accept-package-agreements --accept-source-agreements
+  }}
+}}
+if (-not (Test-Path $wgExe)) {{
+  Write-Host "[CHYBA] WireGuard neni nainstalovan. Stahni z: $dlUrl" -ForegroundColor Red
+  Start-Process $dlUrl
+  Read-Host 'Po instalaci WireGuardu stiskni Enter pro pokracovani'
+}}
+if (-not (Test-Path $wgExe)) {{
+  throw "WireGuard nebyl nalezen v $wgExe"
+}}
+
+# 4. Ulozeni osobniho WireGuard profilu a instalace tunelove sluzby
+[IO.File]::WriteAllText($confPath, $confText, (New-Object Text.UTF8Encoding($false)))
+& icacls "$confPath" /inheritance:r /grant:r "*S-1-5-32-544:(F)" /grant:r "*S-1-5-18:(F)" | Out-Null
+$svcName = "WireGuardTunnel`$$tunnel"
+if (Get-Service -Name $svcName -ErrorAction SilentlyContinue) {{
+  Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue
+  & "$wgExe" /uninstalltunnelservice "$tunnel" | Out-Null
+  Start-Sleep -Seconds 1
+}}
+& "$wgExe" /installtunnelservice "$confPath" | Out-Null
+Write-Host "[OK] Tunel '$tunnel' nainstalovan." -ForegroundColor Green
+
+# 5. Auto ON/OFF skript (VYP na pracovni Wi-Fi, ZAP mimo praci)
+$toggleCode = @'
+param([string]$TunnelName = '{safe_tunnel}', [string]$WorkSsid = '{wifi_ssid.replace("'", "''")}')
+$svcName = "WireGuardTunnel`$$TunnelName"
+$onWorkWifi = $false
+if ($WorkSsid) {{
+  $out = & netsh wlan show interfaces 2>$null
+  if ($out) {{
+    foreach ($line in $out) {{
+      if ($line -match '^\\s*SSID\\s*:\\s*(.+)$') {{
+        $ssid = $Matches[1].Trim()
+        if ($ssid -ieq $WorkSsid) {{ $onWorkWifi = $true }}
+      }}
+    }}
+  }}
+}}
+$svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+if (-not $svc) {{ exit 0 }}
+if ($onWorkWifi) {{
+  if ($svc.Status -eq 'Running') {{ Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue }}
+}} else {{
+  if ($svc.Status -ne 'Running') {{ Start-Service -Name $svcName -ErrorAction SilentlyContinue }}
+}}
+'@
+[IO.File]::WriteAllText($togglePath, $toggleCode, (New-Object Text.UTF8Encoding($false)))
+
+# 6. Naplanovana uloha (Logon + WLAN connect/disconnect + NetworkProfile change)
+$taskName = 'Infranet-VPN-AutoToggle'
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$togglePath`""
+$tLogon = New-ScheduledTaskTrigger -AtLogOn
+$principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $tLogon -Principal $principal -Settings $settings -Force | Out-Null
+
+try {{
+  $task = Get-ScheduledTask -TaskName $taskName
+  $cim = Get-CimClass -ClassName MSFT_TaskEventTrigger -Namespace Root/Microsoft/Windows/TaskScheduler
+  $trWlan = New-CimInstance -CimClass $cim -ClientOnly
+  $trWlan.Subscription = "<QueryList><Query Id='0' Path='Microsoft-Windows-WLAN-AutoConfig/Operational'><Select Path='Microsoft-Windows-WLAN-AutoConfig/Operational'>*[System[(EventID=8001 or EventID=8003)]]</Select></Query></QueryList>"
+  $trWlan.Enabled = $true
+  $trNet = New-CimInstance -CimClass $cim -ClientOnly
+  $trNet.Subscription = "<QueryList><Query Id='0' Path='Microsoft-Windows-NetworkProfile/Operational'><Select Path='Microsoft-Windows-NetworkProfile/Operational'>*[System[(EventID=10000 or EventID=10001)]]</Select></Query></QueryList>"
+  $trNet.Enabled = $true
+  $task.Triggers = @($tLogon, $trWlan, $trNet)
+  Set-ScheduledTask -InputObject $task | Out-Null
+}} catch {{
+  Write-Host "[WARN] Event triggery se nepodarilo pridat (logon trigger aktivni)." -ForegroundColor Yellow
+}}
+
+# 7. Okamzite pouzit aktualni stav site
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$togglePath"
+Write-Host ""
+Write-Host "HOTOVO! VPN '$tunnel' je aktivni s automatickym prepinanim (VYP na '$wifiSsid', ZAP mimo praci)." -ForegroundColor Green
+Start-Sleep -Seconds 3
+"""
+    ps_b64 = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+    lines = [
+        "@echo off",
+        "setlocal",
+        "echo Spoustim aktivaci VPN jako spravce...",
+        "net session >nul 2>&1",
+        "if %errorlevel% neq 0 (",
+        f'  powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Start-Process powershell.exe -Verb RunAs -ArgumentList \'-NoProfile -ExecutionPolicy Bypass -EncodedCommand {ps_b64}\'"',
+        "  exit /b 0",
+        ")",
+        f"powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand {ps_b64}",
+        "pause",
+        "",
+    ]
+    return "\r\n".join(lines).encode("ascii")
+
+
+def _build_unix_vpn_installer_sh(
+    *,
+    tunnel_name: str,
+    conf_text: str,
+    wifi_ssid: str = "",
+    wifi_password: str = "",
+    cert_crt_url: str = "",
+) -> bytes:
+    """Build a self-contained Linux/macOS .sh installer with embedded WG conf (base64), CA cert, Wi-Fi, and auto-toggle."""
+    safe_tunnel = sanitize_tunnel_name(tunnel_name)
+    conf_b64 = base64.b64encode((conf_text.strip() + "\n").encode("utf-8")).decode("ascii")
+    ssid_b64 = base64.b64encode(wifi_ssid.encode("utf-8")).decode("ascii")
+    pw_b64 = base64.b64encode(wifi_password.encode("utf-8")).decode("ascii")
+    cert_b64 = base64.b64encode(cert_crt_url.encode("utf-8")).decode("ascii")
+
+    script = f"""#!/usr/bin/env bash
+set -euo pipefail
+
+TUNNEL="{safe_tunnel}"
+CONF_B64="{conf_b64}"
+WIFI_SSID="$(printf '%s' '{ssid_b64}' | base64 -d 2>/dev/null || printf '%s' '{ssid_b64}' | base64 -D)"
+WIFI_PASS="$(printf '%s' '{pw_b64}' | base64 -d 2>/dev/null || printf '%s' '{pw_b64}' | base64 -D)"
+CERT_URL="$(printf '%s' '{cert_b64}' | base64 -d 2>/dev/null || printf '%s' '{cert_b64}' | base64 -D)"
+
+OS="$(uname -s)"
+if [[ "${{OS}}" == "Darwin" ]]; then
+  OUT_CONF="${{HOME}}/Downloads/${{TUNNEL}}.conf"
+  printf '%s' "${{CONF_B64}}" | base64 -D > "${{OUT_CONF}}"
+  chmod 600 "${{OUT_CONF}}"
+  echo "[OK] Profil uložen do: ${{OUT_CONF}}"
+  echo "Otevři aplikaci WireGuard → Import tunnel(s) from file → vyber ${{OUT_CONF}}."
+  exit 0
+fi
+
+if [[ "${{EUID}}" -ne 0 ]]; then
+  exec sudo bash "$0" "$@"
+fi
+
+# 1. Instalace wireguard-tools pokud chybí
+if ! command -v wg-quick >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get update && apt-get install -y wireguard-tools
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y wireguard-tools
+  elif command -v pacman >/dev/null 2>&1; then
+    pacman -Sy --noconfirm wireguard-tools
+  fi
+fi
+
+# 2. Lokální CA certifikát (volitelně)
+if [[ -n "${{CERT_URL}}" ]] && command -v curl >/dev/null 2>&1; then
+  if [[ -d /usr/local/share/ca-certificates ]] && command -v update-ca-certificates >/dev/null 2>&1; then
+    curl -fsSL "${{CERT_URL}}" -o "/usr/local/share/ca-certificates/infranet-ca.crt" && update-ca-certificates || true
+  elif [[ -d /etc/pki/ca-trust/source/anchors ]] && command -v update-ca-trust >/dev/null 2>&1; then
+    curl -fsSL "${{CERT_URL}}" -o "/etc/pki/ca-trust/source/anchors/infranet-ca.crt" && update-ca-trust || true
+  fi
+fi
+
+# 3. Uložení WireGuard profilu
+install -d -m 700 /etc/wireguard
+printf '%s' "${{CONF_B64}}" | base64 -d > "/etc/wireguard/${{TUNNEL}}.conf"
+chmod 600 "/etc/wireguard/${{TUNNEL}}.conf"
+echo "[OK] Profil uložen: /etc/wireguard/${{TUNNEL}}.conf"
+
+# 4. Pracovní Wi-Fi + auto-přepínání přes NetworkManager dispatcher
+if command -v nmcli >/dev/null 2>&1 && [[ -n "${{WIFI_SSID}}" ]]; then
+  if [[ -n "${{WIFI_PASS}}" ]]; then
+    nmcli device wifi connect "${{WIFI_SSID}}" password "${{WIFI_PASS}}" >/dev/null 2>&1 || true
+  fi
+  DISP="/etc/NetworkManager/dispatcher.d/99-${{TUNNEL}}-auto"
+  cat > "${{DISP}}" <<'EOF'
+#!/usr/bin/env bash
+TUNNEL="{safe_tunnel}"
+WORK_SSID="$(printf '%s' '{ssid_b64}' | base64 -d 2>/dev/null || true)"
+ACTIVE_SSIDS="$(nmcli -t -f ACTIVE,SSID dev wifi 2>/dev/null | grep '^yes:' | cut -d: -f2- || true)"
+if [[ -n "${{WORK_SSID}}" ]] && echo "${{ACTIVE_SSIDS}}" | grep -Fxq "${{WORK_SSID}}"; then
+  wg-quick down "${{TUNNEL}}" >/dev/null 2>&1 || true
+else
+  wg-quick up "${{TUNNEL}}" >/dev/null 2>&1 || true
+fi
+EOF
+  chmod 755 "${{DISP}}"
+  bash "${{DISP}}" || true
+  echo "[OK] Auto-přepínání VPN nainstalováno (VYP na '${{WIFI_SSID}}', ZAP mimo práci)."
+else
+  wg-quick up "${{TUNNEL}}" || true
+  echo "[OK] VPN tunel '${{TUNNEL}}' spuštěn."
+fi
+"""
+    return script.replace("\r\n", "\n").encode("utf-8")
+
+
 def _page_shell(
     title: str,
     body: str,
@@ -387,14 +668,13 @@ def _page_shell(
     brand_name: str = "Infranet",
     active_nav: str = "",
     logo_url: str = "",
+    logo_dark_url: str = "",
 ) -> bytes:
     esc_title = html.escape(title)
     esc_brand = html.escape(brand_name or "Infranet")
-    logo_html = (
-        f"<span class='brand-logo-wrap'><img class='brand-logo' src='{html.escape(logo_url)}' alt='HWLab'></span>"
-        if logo_url
-        else ""
-    )
+    pic_html = _render_logo_picture(logo_url, logo_dark_url, css_class="brand-logo", alt="HWLab")
+    wrap_cls = "brand-logo-wrap no-pill" if logo_dark_url else "brand-logo-wrap"
+    logo_html = f"<span class='{wrap_cls}'>{pic_html}</span>" if pic_html else ""
     nav_html = ""
     if show_nav:
         def _nav_link(href: str, label: str, key: str) -> str:
@@ -570,9 +850,15 @@ def _page_shell(
       padding: 4px 8px;
       border: 1px solid #00000012;
     }}
+    .brand-logo-wrap.no-pill {{
+      background: transparent;
+      border-color: transparent;
+      padding: 2px 4px;
+    }}
     .brand-logo {{ height: 30px; width: auto; display: block; }}
     .brand-logo-lg {{ height: 54px; width: auto; display: block; margin: 0 auto; }}
     .login-logo {{ display: inline-flex; background: #FFFFFF; padding: 8px 14px; border-radius: 8px; border: 1px solid #00000014; margin-bottom: 0.85rem; }}
+    .login-logo.no-pill {{ background: transparent; border-color: transparent; padding: 4px 0; }}
     nav .brand-title {{ font-size: 1.2rem; color: var(--hw-red); }}
     nav a {{ text-decoration: none; padding: 0.32rem 0.65rem; border-radius: 6px; color: var(--text); font-weight: 500; }}
     nav a:hover {{ background: #EE403714; color: var(--hw-red); }}
@@ -923,23 +1209,28 @@ def create_server(
             self.end_headers()
             self.wfile.write(payload)
 
-        def _brand_logo_url(self) -> str:
+        def _brand_logo_urls(self) -> tuple[str, str]:
             site = self._site_config()
-            fname = (site.brand_logo_filename or "").strip()
-            if not fname or "/" in fname or "\\" in fname or ".." in fname:
-                return ""
-            if cert_assets_dir is None or not cert_assets_dir.is_dir():
-                return ""
-            target = (cert_assets_dir / fname).resolve()
-            try:
-                target.relative_to(cert_assets_dir.resolve())
-            except ValueError:
-                return ""
-            return "/brand/logo" if target.is_file() else ""
+            def _exists(fname_raw: str) -> bool:
+                fname = (fname_raw or "").strip()
+                if not fname or "/" in fname or "\\" in fname or ".." in fname:
+                    return False
+                if cert_assets_dir is None or not cert_assets_dir.is_dir():
+                    return False
+                target = (cert_assets_dir / fname).resolve()
+                try:
+                    target.relative_to(cert_assets_dir.resolve())
+                except ValueError:
+                    return False
+                return target.is_file()
 
-        def _handle_brand_logo(self) -> None:
+            light = "/brand/logo" if _exists(site.brand_logo_filename) else ""
+            dark = "/brand/logo-dark" if _exists(site.brand_logo_dark_filename) else ""
+            return light, dark
+
+        def _handle_brand_logo(self, dark: bool = False) -> None:
             site = self._site_config()
-            fname = (site.brand_logo_filename or "").strip()
+            fname = ((site.brand_logo_dark_filename if dark else site.brand_logo_filename) or "").strip()
             if not fname or "/" in fname or "\\" in fname or ".." in fname:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                 return
@@ -964,6 +1255,45 @@ def create_server(
                 extra_headers={"Cache-Control": "public, max-age=3600"},
             )
 
+        def _client_ip(self) -> str:
+            real_ip = (self.headers.get("X-Real-IP") or "").strip()
+            if real_ip:
+                return real_ip
+            xff = (self.headers.get("X-Forwarded-For") or "").strip()
+            if xff:
+                return xff.split(",", 1)[0].strip()
+            if self.client_address:
+                return str(self.client_address[0]).strip()
+            return ""
+
+        def _is_request_via_vpn(self, my_wg: WireGuardProfile | None, site: SiteConfig) -> bool:
+            raw_ip = self._client_ip()
+            if not raw_ip:
+                return False
+            try:
+                cip = ipaddress.ip_address(raw_ip)
+            except ValueError:
+                return False
+            if my_wg is not None and my_wg.address:
+                try:
+                    wg_ip = ipaddress.ip_address(my_wg.address.split("/", 1)[0].strip())
+                    if cip == wg_ip:
+                        return True
+                    if isinstance(cip, ipaddress.IPv4Address) and isinstance(wg_ip, ipaddress.IPv4Address):
+                        net = ipaddress.ip_network(f"{wg_ip}/24", strict=False)
+                        if cip in net:
+                            return True
+                except ValueError:
+                    pass
+            if site.vpn.subnet_cidr:
+                try:
+                    sub_net = ipaddress.ip_network(site.vpn.subnet_cidr.strip(), strict=False)
+                    if cip in sub_net:
+                        return True
+                except ValueError:
+                    pass
+            return False
+
         def _send_html(
             self,
             status: int,
@@ -974,6 +1304,7 @@ def create_server(
         ) -> None:
             sess = self._current_session()
             brand = self._site_config().portal_name or "Infranet"
+            light_logo, dark_logo = self._brand_logo_urls()
             self._send_bytes(
                 status,
                 "text/html; charset=utf-8",
@@ -984,7 +1315,8 @@ def create_server(
                     show_nav=show_nav,
                     brand_name=brand,
                     active_nav=active_nav,
-                    logo_url=self._brand_logo_url(),
+                    logo_url=light_logo,
+                    logo_dark_url=dark_logo,
                 ),
             )
 
@@ -1016,7 +1348,11 @@ def create_server(
                 return
 
             if path == "/brand/logo":
-                self._handle_brand_logo()
+                self._handle_brand_logo(dark=False)
+                return
+
+            if path == "/brand/logo-dark":
+                self._handle_brand_logo(dark=True)
                 return
 
             if path == "/cert":
@@ -1064,6 +1400,14 @@ def create_server(
 
             if path == "/api/me/vpn.conf":
                 self._handle_my_vpn_conf()
+                return
+
+            if path == "/api/me/install-vpn.cmd":
+                self._handle_my_vpn_installer_cmd()
+                return
+
+            if path == "/api/me/install-vpn.sh":
+                self._handle_my_vpn_installer_sh()
                 return
 
             if path == "/api/me/enroll.json":
@@ -1641,11 +1985,10 @@ def create_server(
                 else f"<p><small class='muted'>Použij svůj e-mail (nebo jméno) a heslo z <strong>{wiki_label}</strong>.</small></p>"
             )
             title_esc = html.escape(site.org_name or "DDM P6")
-            login_logo = (
-                f"<div style='text-align:center'><span class='login-logo'><img class='brand-logo-lg' src='{html.escape(self._brand_logo_url())}' alt='HWLab'></span></div>"
-                if self._brand_logo_url()
-                else ""
-            )
+            light_logo, dark_logo = self._brand_logo_urls()
+            pic_lg = _render_logo_picture(light_logo, dark_logo, css_class="brand-logo-lg", alt="HWLab")
+            lg_wrap_cls = "login-logo no-pill" if dark_logo else "login-logo"
+            login_logo = f"<div style='text-align:center'><span class='{lg_wrap_cls}'>{pic_lg}</span></div>" if pic_lg else ""
             conn_card = _build_connection_card(site)
             body = (
                 "<div style='max-width:460px;margin:3.5rem auto'>"
@@ -2018,6 +2361,65 @@ def create_server(
                 extra_headers={"Content-Disposition": f'attachment; filename="{tunnel}.conf"'},
             )
 
+        def _handle_my_vpn_installer_cmd(self) -> None:
+            sess = self._current_session()
+            if sess is None:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "authentication required"})
+                return
+            wg_prof = self._find_my_wg_profile(sess)
+            if wg_prof is None or not wg_prof.conf_text.strip():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "no wireguard profile mapped for this account"})
+                return
+            site = self._site_config()
+            tunnel = sanitize_tunnel_name(site.vpn.tunnel_name or wg_prof.tunnel_name)
+            slug = sanitize_tunnel_name(wg_prof.name, default="user").lower()
+            cert_url = _safe_http_url(site.cert_crt_url) or (
+                f"{_safe_http_url(site.cert_url)}/{site.cert.crt_filename}" if _safe_http_url(site.cert_url) else ""
+            )
+            payload = _build_windows_vpn_installer_cmd(
+                tunnel_name=tunnel,
+                conf_text=wg_prof.conf_text,
+                wifi_ssid=site.local_wifi_name,
+                wifi_password=site.local_wifi_password,
+                cert_crt_url=cert_url,
+                download_url=site.vpn.download_url,
+            )
+            self._send_bytes(
+                HTTPStatus.OK,
+                "application/octet-stream",
+                payload,
+                extra_headers={"Content-Disposition": f'attachment; filename="install-{tunnel}-{slug}.cmd"'},
+            )
+
+        def _handle_my_vpn_installer_sh(self) -> None:
+            sess = self._current_session()
+            if sess is None:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "authentication required"})
+                return
+            wg_prof = self._find_my_wg_profile(sess)
+            if wg_prof is None or not wg_prof.conf_text.strip():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "no wireguard profile mapped for this account"})
+                return
+            site = self._site_config()
+            tunnel = sanitize_tunnel_name(site.vpn.tunnel_name or wg_prof.tunnel_name)
+            slug = sanitize_tunnel_name(wg_prof.name, default="user").lower()
+            cert_url = _safe_http_url(site.cert_crt_url) or (
+                f"{_safe_http_url(site.cert_url)}/{site.cert.crt_filename}" if _safe_http_url(site.cert_url) else ""
+            )
+            payload = _build_unix_vpn_installer_sh(
+                tunnel_name=tunnel,
+                conf_text=wg_prof.conf_text,
+                wifi_ssid=site.local_wifi_name,
+                wifi_password=site.local_wifi_password,
+                cert_crt_url=cert_url,
+            )
+            self._send_bytes(
+                HTTPStatus.OK,
+                "text/x-shellscript; charset=utf-8",
+                payload,
+                extra_headers={"Content-Disposition": f'attachment; filename="install-{tunnel}-{slug}.sh"'},
+            )
+
         def _handle_my_enroll_json(self) -> None:
             sess = self._current_session()
             if sess is None:
@@ -2027,19 +2429,22 @@ def create_server(
             sess_name = str(sess.get("name") or "").strip()
             wg_prof = self._find_my_wg_profile(sess)
 
-            # Match existing attendance profile strictly to the signed-in user (never cross emails or bare first names)
+            # Match existing attendance profile strictly to the signed-in user (supports .cz/.eu same local-part)
             matched_user: UserProfile | None = None
             name_key = normalize_match_key(sess_name)
             local_key = normalize_match_key(sess_email.split("@", 1)[0]) if "@" in sess_email else ""
             local_slug = re.sub(r"[^a-z0-9_-]+", "_", local_key).strip("_-") if local_key else ""
             for u in registry.list_users():
-                if sess_email and u.email and u.email.lower() != sess_email:
+                if not _emails_compatible(sess_email, u.email):
                     continue
                 if sess_email and u.email and u.email.lower() == sess_email:
                     matched_user = u
                     break
+                if sess_email and u.email and _emails_same_local(sess_email, u.email):
+                    matched_user = u
+                    break
                 u_key = normalize_match_key(u.display_name)
-                if name_key and len(name_key.split()) >= 2 and not u.email and u_key == name_key:
+                if name_key and len(name_key.split()) >= 2 and u_key == name_key:
                     matched_user = u
                     break
                 if local_slug and normalize_match_key(u.user_id) == local_slug:
@@ -2416,27 +2821,38 @@ def create_server(
                 )
 
             site = self._site_config()
-            net_label = html.escape(site.local_network_label or "Lokální síť")
-            if site.vpn.enabled:
-                net_label += f" · {html.escape(site.vpn.protocol or 'VPN')}"
-            conn_card = _build_connection_card(site)
-
-            my_bundle_card = ""
             sess = self._current_session()
             my_wg = self._find_my_wg_profile(sess)
-            if sess is not None and my_wg is not None:
+            vpn_active = self._is_request_via_vpn(my_wg, site)
+            client_ip = self._client_ip()
+
+            net_label = html.escape(site.local_network_label or "Lokální síť")
+            if vpn_active:
+                net_label += f" · <span class='badge ok'>🔒 VPN aktivní ({html.escape(client_ip)})</span>"
+            elif site.vpn.enabled:
+                net_label += f" · {html.escape(site.vpn.protocol or 'VPN')}"
+
+            # Hide VPN activation guide/card completely when the user is already connected via VPN
+            conn_card = "" if vpn_active else _build_connection_card(site)
+
+            my_bundle_card = ""
+            if not vpn_active and sess is not None and my_wg is not None:
                 wg_addr = html.escape(my_wg.address or "—")
                 my_bundle_card = (
-                    "<div class='card' style='border-color:#EE4037'>"
-                    "<h2>🔐 Můj instalační balíček (Wi-Fi + auto-VPN)</h2>"
-                    f"<p>Tvůj osobní WireGuard účet (<strong>{html.escape(my_wg.name)}</strong>, IP <code>{wg_addr}</code>) je spárovaný. "
-                    "Balíček obsahuje pracovní Wi-Fi, certifikát i automatické přepínání VPN (VYP v práci, ZAP mimo práci).</p>"
-                    "<p style='display:flex;gap:0.5rem;flex-wrap:wrap'>"
-                    "<a class='btn' href='/api/me/enroll.json'>⬇️ Stáhnout můj .enroll.json</a>"
-                    "<a class='btn secondary' href='/api/me/vpn.conf'>⬇️ Stáhnout jen WireGuard (.conf)</a>"
-                    "</p>"
-                    "<p><small class='muted'>Windows: <code>powershell -ExecutionPolicy Bypass -File .\\client\\setup-user.ps1 -ConfigFile .\\*.enroll.json</code><br>"
-                    "Linux / macOS: <code>bash ./client/setup-user.sh ./*.enroll.json</code></small></p>"
+                    "<div id='vpn-activate' class='card' style='border-color:#EE4037'>"
+                    "<h2>🔐 Aktivace VPN (1 kliknutí)</h2>"
+                    f"<p>Napárováno na tvůj účet (<strong>{html.escape(my_wg.name)}</strong>, IP <code>{wg_addr}</code>). "
+                    "Instalační soubor automaticky nastaví WireGuard, certifikát i auto-přepínání (VYP na pracovní Wi-Fi, ZAP mimo práci).</p>"
+                    "<div style='display:flex;gap:0.65rem;flex-wrap:wrap;margin-bottom:0.5rem'>"
+                    "<a class='btn' id='vpn-btn-win' href='/api/me/install-vpn.cmd'>⬇ Aktivovat VPN – Windows (.cmd)</a>"
+                    "<a class='btn secondary' id='vpn-btn-unix' href='/api/me/install-vpn.sh'>⬇ Aktivovat VPN – Linux / macOS (.sh)</a>"
+                    "</div>"
+                    "<details style='margin-top:0.6rem'><summary><small class='muted'>Další možnosti (mobilní .conf, ruční .enroll.json)</small></summary>"
+                    "<p style='display:flex;gap:0.5rem;flex-wrap:wrap;margin:0.6rem 0 0'>"
+                    "<a class='btn secondary sm' href='/api/me/vpn.conf'>⬇ WireGuard profil (.conf)</a>"
+                    "<a class='btn secondary sm' href='/api/me/enroll.json'>⬇ Celý .enroll.json</a>"
+                    "</p></details>"
+                    "<script>(function(){const ua=navigator.userAgent||'';if(/Linux|Macintosh|Mac OS/.test(ua)&&!/Windows/.test(ua)){const u=document.getElementById('vpn-btn-unix');const w=document.getElementById('vpn-btn-win');if(u&&w){u.classList.remove('secondary');w.classList.add('secondary');}}})();</script>"
                     "</div>"
                 )
 

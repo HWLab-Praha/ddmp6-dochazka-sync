@@ -3473,3 +3473,200 @@ def test_same_surname_collisions_and_brand_identity(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_cross_domain_pairing_dark_logo_vpn_hide_and_1click_installers(tmp_path: Path) -> None:
+    import base64
+    import bcrypt
+
+    from dochazka.accounts import build_accounts_matrix
+    from dochazka.web_auth import AuthAccount, WebAuthStore
+    from dochazka.wireguard import WireGuardProfile, WireGuardStore
+
+    plan_path = tmp_path / "data" / "shared_ideal_week.xlsx"
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
+    plan_path.write_bytes(_make_synthetic_xlsx([("Svoboda", "visible", [(1, {"A": ("Pracovní doba", None)})])]))
+
+    auth_path = tmp_path / "data" / "auth_users.json"
+    auth_store = WebAuthStore(auth_path)
+    pw_hash = bcrypt.hashpw(b"pw123", bcrypt.gensalt(rounds=4)).decode("ascii")
+    auth_store.import_accounts(
+        [
+            AuthAccount(name="Admin", email="admin@org.example.invalid", password_hash=pw_hash, is_admin=True),
+            AuthAccount(name="Petr", email="petr.svoboda@org-cz.example.invalid", password_hash=pw_hash, is_admin=False),
+            AuthAccount(name="Eva", email="eva.svoboda@org-cz.example.invalid", password_hash=pw_hash, is_admin=False),
+        ]
+    )
+
+    wg_path = tmp_path / "data" / "wireguard_profiles.json"
+    wg_store = WireGuardStore(wg_path)
+    wg_conf_petr = "[Interface]\nPrivateKey = SYNTHETIC_FAKE_KEY_PETR\nAddress = 198.51.100.11/24\n"
+    wg_store.save_profiles(
+        [
+            WireGuardProfile(
+                client_id="1",
+                name="Petr",
+                email="petr.svoboda@org-cz.example.invalid",
+                address="198.51.100.11",
+                enabled=True,
+                tunnel_name="lab-vpn",
+                conf_text=wg_conf_petr,
+            ),
+        ]
+    )
+
+    cert_dir = tmp_path / "cert_assets"
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    light_bytes = b"\x89PNG\r\n\x1a\nlight"
+    dark_bytes = b"\x89PNG\r\n\x1a\ndark-white"
+    (cert_dir / "logo-light.png").write_bytes(light_bytes)
+    (cert_dir / "logo-dark.png").write_bytes(dark_bytes)
+
+    site_path = tmp_path / "data" / "site_config.json"
+    site_path.write_text(
+        json.dumps(
+            {
+                "portal_name": "Infranet",
+                "org_name": "Lab",
+                "local_wifi_name": "Demo-Work-WiFi",
+                "local_wifi_password": "DemoWifiPassword123",
+                "cert_crt_url": "http://cert.example.invalid/ca.crt",
+                "brand_logo_filename": "logo-light.png",
+                "brand_logo_dark_filename": "logo-dark.png",
+                "vpn": {"enabled": True, "protocol": "WireGuard", "tunnel_name": "lab-vpn"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "auth": {"tenant_id": "t", "client_id": "c"},
+                "excel": {"sharepoint_url": "https://example.invalid/x.xlsx", "worksheet_name": "Test"},
+                "team": {
+                    "users_dir": str(tmp_path / "users"),
+                    "login_required": True,
+                    "auth_users_path": str(auth_path),
+                    "shared_plan_path": str(plan_path),
+                    "site_config_path": str(site_path),
+                    "wireguard_profiles_path": str(wg_path),
+                    "cert_assets_dir": str(cert_dir),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    registry = UserRegistry(cfg.team.users_dir)
+
+    # Profile uses .eu org domain while BookStack uses .cz domain — same local-part must pair cleanly
+    registry.save_user(
+        UserProfile(
+            user_id="svoboda",
+            display_name="Petr Svoboda",
+            email="petr.svoboda@org-eu.example.invalid",
+            worksheet_name="Svoboda",
+        )
+    )
+    matrix = build_accounts_matrix(auth_store, wg_store, registry, cfg, shared_plan_path=plan_path)
+    assert matrix["orphan_users"] == []
+    by_email = {r["email"]: r for r in matrix["rows"]}
+    assert by_email["petr.svoboda@org-cz.example.invalid"]["user"]["user_id"] == "svoboda"
+    assert by_email["eva.svoboda@org-cz.example.invalid"]["user"] is None
+
+    server = create_server(cfg, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect())
+    try:
+        # 1. Public dark logo route + <picture> in /login
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/brand/logo-dark") as r_dark:
+            assert r_dark.status == 200
+            assert r_dark.headers.get("Content-Type") == "image/png"
+            assert r_dark.read() == dark_bytes
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/login") as r_log:
+            log_html = r_log.read().decode("utf-8")
+        assert "<picture>" in log_html
+        assert "/brand/logo-dark" in log_html
+        assert "prefers-color-scheme: dark" in log_html
+
+        # 2. Unauthenticated installer downloads -> 401
+        for path in ("/api/me/install-vpn.cmd", "/api/me/install-vpn.sh"):
+            with pytest.raises(urllib.error.HTTPError) as e_unauth:
+                opener.open(f"http://127.0.0.1:{port}{path}")
+            assert e_unauth.value.code == 401
+
+        # 3. Login as Petr
+        with pytest.raises(urllib.error.HTTPError) as e_login:
+            opener.open(
+                urllib.request.Request(
+                    f"http://127.0.0.1:{port}/login",
+                    data=urllib.parse.urlencode({"identifier": "petr.svoboda@org-cz.example.invalid", "password": "pw123"}).encode("utf-8"),
+                    method="POST",
+                )
+            )
+        petr_cookie = e_login.value.headers.get("Set-Cookie", "").split(";", 1)[0]
+
+        # 4. LAN IP -> streamlined VPN activation card visible (no secret keys leaked in HTML!)
+        with urllib.request.urlopen(
+            urllib.request.Request(
+                f"http://127.0.0.1:{port}/",
+                headers={"Cookie": petr_cookie, "X-Real-IP": "192.0.2.50"},
+            )
+        ) as r_lan:
+            lan_html = r_lan.read().decode("utf-8")
+        assert "id='vpn-activate'" in lan_html
+        assert "/api/me/install-vpn.cmd" in lan_html
+        assert "/api/me/install-vpn.sh" in lan_html
+        assert "SYNTHETIC_FAKE_KEY_PETR" not in lan_html
+        assert "DemoWifiPassword123" not in lan_html
+
+        # 5. VPN IP -> VPN activation card AND VPN guide hidden, shows active badge
+        with urllib.request.urlopen(
+            urllib.request.Request(
+                f"http://127.0.0.1:{port}/",
+                headers={"Cookie": petr_cookie, "X-Real-IP": "198.51.100.11"},
+            )
+        ) as r_vpn:
+            vpn_html = r_vpn.read().decode("utf-8")
+        assert "id='vpn-activate'" not in vpn_html
+        assert "/api/me/install-vpn.cmd" not in vpn_html
+        assert "VPN aktivní" in vpn_html
+
+        # 6. Authenticated installers embed Petr's own WG config cleanly
+        with urllib.request.urlopen(
+            urllib.request.Request(f"http://127.0.0.1:{port}/api/me/install-vpn.cmd", headers={"Cookie": petr_cookie})
+        ) as r_cmd:
+            cmd_bytes = r_cmd.read()
+        assert b"\r\n" in cmd_bytes
+        cmd_text = cmd_bytes.decode("ascii")
+        assert "-EncodedCommand " in cmd_text
+        enc_b64 = cmd_text.split("-EncodedCommand ", 1)[1].split("'", 1)[0].split("\r\n", 1)[0].strip()
+        ps_decoded = base64.b64decode(enc_b64).decode("utf-16le")
+        assert "WireGuardTunnel" in ps_decoded
+        assert "Infranet-VPN-AutoToggle" in ps_decoded
+        assert "[IO.File]::Delete" in ps_decoded
+        assert "Remove-Item" not in ps_decoded
+        assert base64.b64encode(wg_conf_petr.encode("utf-8")).decode("ascii") in ps_decoded
+
+        with urllib.request.urlopen(
+            urllib.request.Request(f"http://127.0.0.1:{port}/api/me/install-vpn.sh", headers={"Cookie": petr_cookie})
+        ) as r_sh:
+            sh_bytes = r_sh.read()
+        assert b"\r\n" not in sh_bytes
+        sh_text = sh_bytes.decode("utf-8")
+        assert "/etc/NetworkManager/dispatcher.d/99-${TUNNEL}-auto" in sh_text
+        assert base64.b64encode(wg_conf_petr.encode("utf-8")).decode("ascii") in sh_text
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
