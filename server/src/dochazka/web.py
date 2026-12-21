@@ -1007,9 +1007,9 @@ def _safe_http_url(raw: str) -> str:
     return ""
 
 
-def _build_connection_card(site: SiteConfig) -> str:
+def _build_connection_card(site: SiteConfig, include_cert_link: bool = True) -> str:
     vpn = site.vpn
-    cert_url = _safe_http_url(site.cert_url)
+    cert_url = _safe_http_url(site.cert_url) if include_cert_link else ""
     wiki_url = _safe_http_url(vpn.wiki_url or site.wiki_url)
     dl_url = _safe_http_url(vpn.download_url)
 
@@ -1708,21 +1708,40 @@ def create_server(
                 else ""
             )
 
-            vpn_section = _build_connection_card(site)
             sess = self._current_session()
             my_wg = self._find_my_wg_profile(sess)
-            my_vpn_section = ""
             if sess is not None and my_wg is not None:
-                my_vpn_section = (
+                proto = html.escape(site.vpn.protocol or "WireGuard")
+                tunnel_badge = " <span class='badge ok'>Split-tunnel</span>" if site.vpn.split_tunnel else ""
+                summary_p = f"<p>{html.escape(site.vpn.summary)}</p>" if site.vpn.summary else ""
+                wifi_note_p = (
+                    f"<p style='margin:0.5rem 0 0'><small class='muted'>{html.escape(site.vpn.local_wifi_note)}</small></p>"
+                    if site.vpn.local_wifi_note
+                    else ""
+                )
+                wiki_url = _safe_http_url(site.vpn.wiki_url or site.wiki_url)
+                wiki_btn = (
+                    f"<a class='btn secondary' href='{html.escape(wiki_url)}' target='_blank' rel='noopener'>📖 Podrobný návod VPN ve Wiki</a>"
+                    if wiki_url
+                    else ""
+                )
+                vpn_section = (
                     "<details id='cert-my-vpn' class='card'>"
-                    "<summary>🔐 Nastavit mou VPN na dalším zařízení (1 kliknutí)</summary>"
-                    f"<p>Profil: <strong>{html.escape(my_wg.name)}</strong> (<code>{html.escape(my_wg.address or '—')}</code>).</p>"
-                    "<div style='display:flex;gap:0.65rem;flex-wrap:wrap;margin-bottom:0.5rem'>"
+                    f"<summary>🔐 Připojení z domova přes VPN ({proto})</summary>"
+                    f"<p style='margin:0.6rem 0 0.4rem'>Profil: <strong>{html.escape(my_wg.name)}</strong> "
+                    f"(<code>{html.escape(my_wg.address or '—')}</code>){tunnel_badge}</p>"
+                    f"{summary_p}"
+                    "<div style='display:flex;gap:0.65rem;flex-wrap:wrap;margin-top:0.75rem'>"
                     "<a class='btn' href='/api/me/install-vpn.cmd'>⬇ Windows (.cmd)</a>"
                     "<a class='btn secondary' href='/api/me/install-vpn.sh'>⬇ Linux / macOS (.sh)</a>"
                     "<a class='btn secondary' href='/api/me/vpn.conf'>⬇ WireGuard (.conf)</a>"
-                    "</div></details>"
+                    f"{wiki_btn}"
+                    "</div>"
+                    f"{wifi_note_p}"
+                    "</details>"
                 )
+            else:
+                vpn_section = _build_connection_card(site, include_cert_link=False)
 
             body = (
                 "<div class='card' style='display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap'>"
@@ -1760,7 +1779,6 @@ def create_server(
                 f"{sha_html}"
                 "</details>"
                 f"{services_section}"
-                f"{my_vpn_section}"
                 f"{vpn_section}"
                 "<script>"
                 "(function(){"
@@ -2911,9 +2929,6 @@ def create_server(
             elif site.vpn.enabled:
                 net_label += f" · {html.escape(site.vpn.protocol or 'VPN')}"
 
-            # Hide VPN activation guide/card completely when the user already has VPN active or activated in WireGuard logs
-            conn_card = "" if vpn_activated else _build_connection_card(site)
-
             my_bundle_card = ""
             if not vpn_activated and sess is not None and my_wg is not None:
                 wg_addr = html.escape(my_wg.address or "—")
@@ -2934,6 +2949,9 @@ def create_server(
                     "<script>(function(){const ua=navigator.userAgent||'';if(/Linux|Macintosh|Mac OS/.test(ua)&&!/Windows/.test(ua)){const u=document.getElementById('vpn-btn-unix');const w=document.getElementById('vpn-btn-win');if(u&&w){u.classList.remove('secondary');w.classList.add('secondary');}}})();</script>"
                     "</div>"
                 )
+
+            # Hide generic VPN guide when user already has VPN active/activated or sees the 1-click #vpn-activate card
+            conn_card = "" if (vpn_activated or my_bundle_card) else _build_connection_card(site)
 
             body = (
                 f"{notice}"

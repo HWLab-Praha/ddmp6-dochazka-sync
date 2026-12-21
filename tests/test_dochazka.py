@@ -3937,15 +3937,19 @@ def test_wireguard_status_hides_vpn_activate_and_updates_accounts(tmp_path: Path
         assert "id='vpn-activate'" not in html_prev
         assert "VPN nastavená" in html_prev
 
-        # Never connected (handshake=0, rx=0, tx=0) from LAN IP -> card SHOWN
+        # Never connected (handshake=0, rx=0, tx=0) from LAN IP -> card SHOWN, no duplicate generic VPN card
         c_wait = _login("wait@example.invalid")
         html_wait = _get("/", c_wait)
         assert "id='vpn-activate'" in html_wait
+        assert "Podrobný návod VPN ve Wiki" not in html_wait
+        assert "Jak získat přístup" not in html_wait
 
-        # /cert keeps collapsed self-service VPN section for signed-in user with WG profile
+        # /cert merges personal 1-click VPN + connection info into a single collapsed card (no duplicate, no cert link button)
         html_cert = _get("/cert", c_active)
         assert "id='cert-my-vpn'" in html_cert
         assert "/api/me/install-vpn.cmd" in html_cert
+        assert "Připojení z domova přes VPN (WireGuard) &amp; lokální certifikát" not in html_cert
+        assert "Nainstalovat lokální HTTPS certifikát" not in html_cert
 
         # /accounts displays live WireGuard statuses
         html_acc = _get("/accounts", c_active)
