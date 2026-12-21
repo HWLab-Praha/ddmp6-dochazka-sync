@@ -1,14 +1,84 @@
 from __future__ import annotations
 
+import json
+import os
 import re
 from pathlib import Path
 from typing import Any
 
-from .config import AppConfig
+from .config import AppConfig, normalize_employment_type
 from .ideal_week import list_employee_sheets
 from .users import UserProfile, UserRegistry
 from .web_auth import AuthAccount, WebAuthStore
 from .wireguard import WireGuardProfile, WireGuardStatusStore, WireGuardStore, normalize_match_key
+
+
+class AccountMetaStore:
+    """Private JSON store for persistent per-account metadata (manual HPP/DPP overrides)."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def _load(self) -> dict[str, Any]:
+        if not self.path.is_file():
+            return {"employment_types": {}}
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {"employment_types": {}}
+        if not isinstance(raw, dict):
+            return {"employment_types": {}}
+        emp = raw.get("employment_types")
+        if not isinstance(emp, dict):
+            raw["employment_types"] = {}
+        return raw
+
+    def _save(self, data: dict[str, Any]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, self.path)
+        try:
+            os.chmod(self.path, 0o600)
+        except OSError:
+            pass
+
+    def get_employment_types(self) -> dict[str, str]:
+        emp = self._load().get("employment_types", {})
+        out: dict[str, str] = {}
+        for k, v in emp.items():
+            key = str(k).strip().lower()
+            val = str(v).strip().lower()
+            if key and val in ("hpp", "dpp"):
+                out[key] = val
+        return out
+
+    def get_employment_type(self, email: str) -> str | None:
+        key = (email or "").strip().lower()
+        if not key:
+            return None
+        return self.get_employment_types().get(key)
+
+    def set_employment_type(self, email: str, employment_type: str | None) -> None:
+        key = (email or "").strip().lower()
+        if not key:
+            raise ValueError("E-mail účtu je povinný.")
+        data = self._load()
+        emp: dict[str, str] = {
+            str(k).strip().lower(): str(v).strip().lower()
+            for k, v in (data.get("employment_types") or {}).items()
+            if str(k).strip() and str(v).strip().lower() in ("hpp", "dpp")
+        }
+        if employment_type is None or str(employment_type).strip().lower() in ("", "auto"):
+            emp.pop(key, None)
+        else:
+            emp[key] = normalize_employment_type(employment_type)
+        data["employment_types"] = dict(sorted(emp.items()))
+        self._save(data)
 
 
 def _emails_compatible(email_a: str, email_b: str) -> bool:
@@ -215,9 +285,20 @@ def build_accounts_matrix(
     cfg: AppConfig,
     shared_plan_path: Path | None = None,
     wg_status_store: WireGuardStatusStore | None = None,
+    account_meta_store: AccountMetaStore | None = None,
+    hidden_emails: set[str] | None = None,
 ) -> dict[str, Any]:
     """Build cross-service account pairing matrix (BookStack <-> WireGuard <-> Docházka <-> M365 <-> Plan)."""
-    bs_accounts = auth_store.list_accounts()
+    all_bs_accounts = auth_store.list_accounts()
+    hidden = (
+        {e.strip().lower() for e in hidden_emails if e.strip()}
+        if hidden_emails is not None
+        else {e.strip().lower() for e in (cfg.team.hidden_account_emails or []) if e.strip()}
+    )
+    bs_accounts = [acc for acc in all_bs_accounts if acc.email.strip().lower() not in hidden]
+    hidden_count = len(all_bs_accounts) - len(bs_accounts)
+    emp_overrides = account_meta_store.get_employment_types() if account_meta_store is not None else {}
+
     wg_profiles = wg_store.list_profiles()
     wg_status_available = bool(wg_status_store is not None and wg_status_store.is_available())
     wg_statuses = wg_status_store.get_all() if wg_status_available and wg_status_store is not None else {}
@@ -259,6 +340,11 @@ def build_accounts_matrix(
     m365_connected = 0
     plan_paired = 0
     ambiguous_plans = 0
+    hpp_total = 0
+    dpp_total = 0
+    hpp_enrolled = 0
+    hpp_m365_connected = 0
+    hpp_plan_paired = 0
 
     for acc in bs_accounts:
         wg: WireGuardProfile | None = wg_store.find_for_user(
@@ -298,6 +384,34 @@ def build_accounts_matrix(
         if plan_ambiguous:
             ambiguous_plans += 1
 
+        email_norm = acc.email.strip().lower()
+        if email_norm in emp_overrides:
+            emp_type = emp_overrides[email_norm]
+            emp_source = "manual"
+        elif u is not None and u.employment_type == "dpp":
+            emp_type = "dpp"
+            emp_source = "manual"
+        elif shared_sheets:
+            has_plan_hint = bool(sheet_name) or bool(plan_ambiguous and plan_candidates) or (
+                u is not None and isinstance(u.ideal_week, dict)
+            )
+            emp_type = "hpp" if has_plan_hint else "dpp"
+            emp_source = "auto"
+        else:
+            emp_type = u.employment_type if u is not None else "hpp"
+            emp_source = "auto"
+
+        if emp_type == "dpp":
+            dpp_total += 1
+        else:
+            hpp_total += 1
+            if u is not None:
+                hpp_enrolled += 1
+            if m365 in ("own_ok", "shared_ok"):
+                hpp_m365_connected += 1
+            if sheet_name:
+                hpp_plan_paired += 1
+
         weekly_target: float | None = None
         if u is not None and isinstance(u.ideal_week, dict):
             raw_w = u.ideal_week.get("weekly_hours_target")
@@ -336,11 +450,14 @@ def build_accounts_matrix(
                         "ha_entity_id": u.ha_entity_id,
                         "worksheet_name": u.worksheet_name,
                         "weekly_hours_target": weekly_target,
+                        "employment_type": u.employment_type,
                     }
                     if u is not None
                     else None
                 ),
                 "m365_status": m365,
+                "employment_type": emp_type,
+                "employment_source": emp_source,
                 "plan_sheet": sheet_name,
                 "plan_ambiguous": plan_ambiguous,
                 "plan_candidates": plan_candidates,
@@ -383,5 +500,11 @@ def build_accounts_matrix(
             "plan_paired": plan_paired,
             "ambiguous_plans": ambiguous_plans,
             "worksheet_conflicts": len(worksheet_conflicts),
+            "hpp_total": hpp_total,
+            "dpp_total": dpp_total,
+            "hpp_enrolled": hpp_enrolled,
+            "hpp_m365_connected": hpp_m365_connected,
+            "hpp_plan_paired": hpp_plan_paired,
+            "hidden_accounts": hidden_count,
         },
     }

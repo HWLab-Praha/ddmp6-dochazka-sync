@@ -887,6 +887,9 @@ def sync_team_for_date(
 
     failures = 0
     for profile in users:
+        if profile.employment_type == "dpp":
+            print(f"[{profile.user_id}] DPP účet – přeskakuji automatický HPP sync.", flush=True)
+            continue
         prefix = f"[{profile.user_id}] "
         try:
             user_cfg = build_user_config(base_cfg, profile, registry)
@@ -1133,6 +1136,8 @@ def cmd_check_hours(cfg: AppConfig, args: argparse.Namespace) -> int:
     targets: list[tuple[AppConfig, UserProfile | None]] = []
     if args.all:
         for p in registry.list_users(enabled_only=True):
+            if p.employment_type == "dpp":
+                continue
             targets.append((build_user_config(cfg, p, registry), p))
     if not targets:
         targets.append(_resolve_target_config(cfg, args.user))

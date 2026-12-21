@@ -23,7 +23,15 @@ VALID_SOURCES = frozenset(
 VALID_MATCH_MODES = frozenset({"exact", "substring"})
 VALID_ROUNDING_MODES = frozenset({"round", "ceil", "floor"})
 VALID_ROUNDING_STEPS = frozenset({0.5, 1.0})
+VALID_EMPLOYMENT_TYPES = frozenset({"hpp", "dpp"})
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def normalize_employment_type(raw: Any, default: str = "hpp") -> str:
+    val = str(raw or "").strip().lower()
+    if val in VALID_EMPLOYMENT_TYPES:
+        return val
+    return default if default in VALID_EMPLOYMENT_TYPES else "hpp"
 
 
 @dataclass
@@ -223,6 +231,8 @@ class TeamConfig:
     wireguard_profiles_path: Path | None = None
     wireguard_status_path: Path | None = None
     cert_assets_dir: Path | None = None
+    hidden_account_emails: list[str] = field(default_factory=lambda: ["admin@admin.com"])
+    account_meta_path: Path | None = None
 
 
 @dataclass
@@ -626,6 +636,24 @@ def load_config(path: Path) -> AppConfig:
             str(team_raw.get("wireguard_status_path", str(users_dir_path.parent / "wireguard_status.json"))),
         ),
     )
+    account_meta_path = _resolve_path(
+        root_dir,
+        _env_str(
+            "ACCOUNT_META_PATH",
+            str(team_raw.get("account_meta_path", str(users_dir_path.parent / "account_meta.json"))),
+        ),
+    )
+    raw_hidden_env = os.environ.get("HIDDEN_ACCOUNT_EMAILS")
+    if raw_hidden_env is not None and raw_hidden_env.strip() != "":
+        hidden_account_emails = [
+            e.strip().lower() for e in raw_hidden_env.split(",") if e.strip()
+        ]
+    elif isinstance(team_raw.get("hidden_account_emails"), list):
+        hidden_account_emails = [
+            str(e).strip().lower() for e in team_raw["hidden_account_emails"] if str(e).strip()
+        ]
+    else:
+        hidden_account_emails = ["admin@admin.com"]
     cert_assets_raw = _env_str("CERT_ASSETS_DIR", str(team_raw.get("cert_assets_dir", "")))
     if cert_assets_raw:
         cert_assets_dir: Path | None = _resolve_path(root_dir, cert_assets_raw)
@@ -711,6 +739,8 @@ def load_config(path: Path) -> AppConfig:
             wireguard_profiles_path=wireguard_profiles_path,
             wireguard_status_path=wireguard_status_path,
             cert_assets_dir=cert_assets_dir,
+            hidden_account_emails=hidden_account_emails,
+            account_meta_path=account_meta_path,
         ),
         presence=PresenceConfig(
             lan_enabled=_parse_bool(

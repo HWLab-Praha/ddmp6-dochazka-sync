@@ -95,8 +95,11 @@ def _enroll_single_user(
         raise ValueError("Záznam uživatele musí být JSON objekt.")
 
     user_id = validate_user_id(str(raw.get("user_id", "")))
+    existing = registry.get_user(user_id)
+    emp_raw = str(raw.get("employment_type", existing.employment_type if existing else "hpp")).strip().lower()
+    employment_type = emp_raw if emp_raw in ("hpp", "dpp") else "hpp"
     worksheet_name = str(raw.get("worksheet_name", "")).strip()
-    if not worksheet_name:
+    if not worksheet_name and employment_type != "dpp":
         raise ValueError(f"Uživatel '{user_id}': chybí povinné pole 'worksheet_name'.")
 
     raw_source = str(raw.get("source") or base_cfg.source or "home_assistant").strip().lower()
@@ -112,8 +115,6 @@ def _enroll_single_user(
         auth_mode = "own"
     if auth_mode == "shared" and not base_cfg.team.shared_auth_user_id:
         auth_mode = "own"
-
-    existing = registry.get_user(user_id)
 
     ha_entity_id = str(raw.get("ha_entity_id") if "ha_entity_id" in raw else (existing.ha_entity_id if existing else "")).strip()
     ssids = _split_str_list(raw.get("wifi_ssids"), existing.wifi_ssids if existing else base_cfg.wifi.ssids)
@@ -200,6 +201,7 @@ def _enroll_single_user(
         nfc_tags=nfc_tags,
         ha_active_states=ha_states,
         auth_mode=auth_mode,
+        employment_type=employment_type,
     )
     saved = registry.save_user(profile)
     _chmod_private(registry.profile_path(saved.user_id))

@@ -3961,3 +3961,174 @@ def test_wireguard_status_hides_vpn_activate_and_updates_accounts(tmp_path: Path
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_hidden_admin_and_hpp_dpp_split(tmp_path: Path) -> None:
+    import bcrypt
+    from dochazka.accounts import AccountMetaStore, build_accounts_matrix
+    from dochazka.web_auth import AuthAccount
+    from dochazka.wireguard import WireGuardProfile, WireGuardStore
+
+    auth_path = tmp_path / "auth_users.json"
+    wg_path = tmp_path / "wireguard_profiles.json"
+    meta_path = tmp_path / "account_meta.json"
+    plan_path = tmp_path / "shared_ideal_week.xlsx"
+    users_dir = tmp_path / "users"
+
+    # Build a synthetic shared plan xlsx with only the HPP employee tab ("Novak")
+    plan_path.write_bytes(
+        _make_synthetic_xlsx(
+            [("Novak", "visible", [(1, {"B": ("s", "Pondělí")}), (2, {"B": ("n", "8")})])]
+        )
+    )
+
+    pw_hash = bcrypt.hashpw(b"test-pw", bcrypt.gensalt(rounds=4)).decode("utf-8")
+    auth_store = WebAuthStore(auth_path)
+    auth_store.import_accounts(
+        [
+            AuthAccount(name="Admin", email="admin@admin.com", password_hash=pw_hash, is_admin=True),
+            AuthAccount(name="Jan Novak", email="jan.novak@example.invalid", password_hash=pw_hash, is_admin=True),
+            AuthAccount(name="Eva Externi", email="eva.externi@example.invalid", password_hash=pw_hash, is_admin=False),
+        ]
+    )
+
+    wg_store = WireGuardStore(wg_path)
+    wg_store.save_profiles(
+        [
+            WireGuardProfile(client_id="w1", name="Jan Novak", email="jan.novak@example.invalid", address="198.51.100.20", enabled=True, conf_text="[Interface]\nPrivateKey = k1\n"),
+            WireGuardProfile(client_id="w2", name="Eva Externi", email="eva.externi@example.invalid", address="198.51.100.21", enabled=True, conf_text="[Interface]\nPrivateKey = k2\n"),
+        ]
+    )
+
+    registry = UserRegistry(users_dir)
+    registry.save_user(
+        UserProfile(
+            user_id="jan_novak",
+            display_name="Jan Novak",
+            email="jan.novak@example.invalid",
+            worksheet_name="Novak",
+            employment_type="hpp",
+        )
+    )
+    registry.save_user(
+        UserProfile(
+            user_id="eva_dpp",
+            display_name="Eva Externi",
+            email="eva.externi@example.invalid",
+            worksheet_name="",
+            employment_type="dpp",
+            calendar_enabled=False,
+        )
+    )
+
+    base_cfg = load_config(ROOT / "server" / "config.example.json")
+    cfg = replace(
+        base_cfg,
+        team=replace(
+            base_cfg.team,
+            users_dir=users_dir,
+            auth_users_path=auth_path,
+            wireguard_profiles_path=wg_path,
+            shared_plan_path=plan_path,
+            account_meta_path=meta_path,
+            hidden_account_emails=["admin@admin.com"],
+            login_required=True,
+            session_secret="sec-hpp-dpp",
+        ),
+    )
+
+    meta_store = AccountMetaStore(meta_path)
+    matrix = build_accounts_matrix(
+        auth_store,
+        wg_store,
+        registry,
+        cfg,
+        shared_plan_path=plan_path,
+        account_meta_store=meta_store,
+    )
+    assert matrix["summary"]["hidden_accounts"] == 1
+    assert matrix["summary"]["bookstack_total"] == 2
+    assert matrix["summary"]["hpp_total"] == 1
+    assert matrix["summary"]["dpp_total"] == 1
+    assert all(r["email"] != "admin@admin.com" for r in matrix["rows"])
+
+    server = create_server(cfg, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        # 1. Hidden admin@admin.com can STILL sign in and view /accounts
+        form = urllib.parse.urlencode({"identifier": "admin@admin.com", "password": "test-pw"}).encode("utf-8")
+        with pytest.raises(urllib.error.HTTPError) as e_login:
+            opener.open(urllib.request.Request(f"http://127.0.0.1:{port}/login", data=form, method="POST"))
+        assert e_login.value.code == 303
+        admin_cookie = e_login.value.headers.get("Set-Cookie", "").split(";", 1)[0]
+
+        with opener.open(urllib.request.Request(f"http://127.0.0.1:{port}/accounts", headers={"Cookie": admin_cookie})) as r_acc:
+            acc_html = r_acc.read().decode("utf-8")
+        assert "admin@admin.com" not in acc_html
+        assert "id='accounts-hpp'" in acc_html
+        assert "id='accounts-dpp'" in acc_html
+        hpp_part = acc_html.split("id='accounts-hpp'", 1)[1].split("id='accounts-dpp'", 1)[0]
+        dpp_part = acc_html.split("id='accounts-dpp'", 1)[1]
+        assert "jan.novak@example.invalid" in hpp_part
+        assert "eva.externi@example.invalid" in dpp_part
+        assert "DPP · mimo HPP výkaz" in dpp_part
+        assert "Chybí" not in dpp_part.split("</table>", 1)[0]
+
+        # 2. Dashboard separates DPP into #dpp-team and excludes DPP from #quick-log and shortfall JS
+        with opener.open(urllib.request.Request(f"http://127.0.0.1:{port}/", headers={"Cookie": admin_cookie})) as r_dash:
+            dash_html = r_dash.read().decode("utf-8")
+        assert "id='dpp-team'" in dash_html
+        assert 'const USERS=["jan_novak"];' in dash_html
+        assert "option value='eva_dpp'" not in dash_html
+
+        # 3. DPP shortfall API always reports has_shortfall=False
+        with opener.open(
+            urllib.request.Request(f"http://127.0.0.1:{port}/api/users/eva_dpp/shortfall", headers={"Cookie": admin_cookie})
+        ) as r_sh:
+            sh = json.loads(r_sh.read().decode("utf-8"))
+        assert sh["employment_type"] == "dpp"
+        assert sh["has_shortfall"] is False
+
+        # 4. DPP profile page hides HPP cards (#topup, #log-hours)
+        with opener.open(urllib.request.Request(f"http://127.0.0.1:{port}/enroll/eva_dpp", headers={"Cookie": admin_cookie})) as r_prof:
+            prof_html = r_prof.read().decode("utf-8")
+        assert "id='dpp-profile-info'" in prof_html
+        assert "id='topup'" not in prof_html
+        assert "id='log-hours'" not in prof_html
+
+        # 5. Admin toggles Eva DPP -> HPP and back HPP -> DPP (persists across BookStack re-import)
+        toggle_to_hpp = urllib.parse.urlencode({"email": "eva.externi@example.invalid", "employment_type": "hpp"}).encode("utf-8")
+        with pytest.raises(urllib.error.HTTPError) as e_sw1:
+            opener.open(
+                urllib.request.Request(
+                    f"http://127.0.0.1:{port}/admin/accounts/employment",
+                    data=toggle_to_hpp,
+                    headers={"Cookie": admin_cookie},
+                    method="POST",
+                )
+            )
+        assert e_sw1.value.code == 303
+        assert meta_store.get_employment_type("eva.externi@example.invalid") == "hpp"
+        assert registry.get_user("eva_dpp").employment_type == "hpp"
+
+        # Re-importing BookStack accounts must NOT wipe the manual override
+        auth_store.import_accounts(
+            [AuthAccount(name="Eva Externi", email="eva.externi@example.invalid", password_hash=pw_hash, is_admin=False)]
+        )
+        m2 = build_accounts_matrix(
+            auth_store, wg_store, registry, cfg, shared_plan_path=plan_path, account_meta_store=meta_store
+        )
+        assert m2["summary"]["hpp_total"] == 2
+        assert m2["summary"]["dpp_total"] == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

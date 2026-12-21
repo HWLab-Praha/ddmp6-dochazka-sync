@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .config import VALID_SOURCES, AppConfig, normalize_bonus_items, resolve_bonus_hours
+from .config import VALID_SOURCES, AppConfig, normalize_bonus_items, normalize_employment_type, resolve_bonus_hours
 from .presence import parse_mac_list, parse_tag_list
 from .wireguard import normalize_match_key
 
@@ -55,6 +55,7 @@ class UserProfile:
     nfc_tags: list[str] = field(default_factory=list)
     ha_active_states: list[str] = field(default_factory=lambda: ["home", "on"])
     auth_mode: str = "own"  # "own" | "shared"
+    employment_type: str = "hpp"  # "hpp" | "dpp"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -80,6 +81,7 @@ class UserProfile:
             "nfc_tags": list(self.nfc_tags),
             "ha_active_states": list(self.ha_active_states),
             "auth_mode": self.auth_mode if self.auth_mode in ("own", "shared") else "own",
+            "employment_type": normalize_employment_type(self.employment_type),
         }
 
     @classmethod
@@ -140,6 +142,7 @@ class UserProfile:
             nfc_tags=tags,
             ha_active_states=ha_states,
             auth_mode=str(data.get("auth_mode", "own")).strip().lower() if str(data.get("auth_mode", "own")).strip().lower() in ("own", "shared") else "own",
+            employment_type=normalize_employment_type(data.get("employment_type"), default="hpp"),
         )
 
 
@@ -207,7 +210,7 @@ class UserRegistry:
     def save_user(self, profile: UserProfile) -> UserProfile:
         safe_id = validate_user_id(profile.user_id)
         profile.user_id = safe_id
-        if not profile.worksheet_name.strip():
+        if profile.employment_type != "dpp" and not profile.worksheet_name.strip():
             raise ValueError("Název listu v Excelu (worksheet_name) nesmí být prázdný.")
         if profile.source not in VALID_SOURCES:
             raise ValueError(f"Neplatný zdroj docházky: {profile.source!r}")

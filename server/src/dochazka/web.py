@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from .accounts import _emails_compatible, _emails_same_local, build_accounts_matrix
+from .accounts import AccountMetaStore, _emails_compatible, _emails_same_local, build_accounts_matrix
 from .bundle import enroll_users_from_payload, save_site_config_file
 from .config import (
     VALID_SOURCES,
@@ -27,6 +27,7 @@ from .config import (
     format_bonus_detail,
     load_site_config,
     normalize_bonus_items,
+    normalize_employment_type,
     resolve_bonus_hours,
     site_config_to_dict,
 )
@@ -1144,10 +1145,12 @@ def create_server(
     site_config_path = cfg.team.site_config_path or (cfg.team.users_dir.parent / "site_config.json")
     wg_profiles_path = cfg.team.wireguard_profiles_path or (cfg.team.users_dir.parent / "wireguard_profiles.json")
     wg_status_path = cfg.team.wireguard_status_path or (cfg.team.users_dir.parent / "wireguard_status.json")
+    account_meta_path = cfg.team.account_meta_path or (cfg.team.users_dir.parent / "account_meta.json")
     cert_assets_dir = cfg.team.cert_assets_dir
     auth_store = WebAuthStore(auth_users_path)
     wg_store = WireGuardStore(wg_profiles_path)
     wg_status_store = WireGuardStatusStore(wg_status_path)
+    account_meta_store = AccountMetaStore(account_meta_path)
     session_secret = cfg.team.session_secret or cfg.team.enroll_code or secrets.token_hex(24)
     sessions = SessionManager(session_secret)
     bind_host = host if host is not None else cfg.team.web_host
@@ -1548,6 +1551,12 @@ def create_server(
                 self._handle_admin_account_toggle()
                 return
 
+            if path == "/admin/accounts/employment":
+                if not self._require_login_html("/accounts"):
+                    return
+                self._handle_admin_account_employment()
+                return
+
             m_pkce_start = _ENROLL_PKCE_START_RE.match(path)
             if m_pkce_start:
                 if not self._require_login_html(path):
@@ -1814,6 +1823,7 @@ def create_server(
                 cfg,
                 shared_plan_path=shared_plan_path,
                 wg_status_store=wg_status_store,
+                account_meta_store=account_meta_store,
             )
             s = matrix["summary"]
 
@@ -1824,11 +1834,11 @@ def create_server(
             )
             stats_html = (
                 "<div class='stats'>"
-                f"<div class='stat'><small class='muted'>BookStack účty</small><div class='num'>{s['bookstack_total']}</div><small class='muted'>{s['bookstack_admins']} adminů</small></div>"
+                f"<div class='stat'><small class='muted'>Zaměstnanci</small><div class='num'>{s['bookstack_total']}</div><small class='muted'>{s['hpp_total']} HPP · {s['dpp_total']} DPP</small></div>"
                 f"<div class='stat'><small class='muted'>WireGuard VPN</small><div class='num'>{s['wg_paired']} / {s['bookstack_total']}</div><small class='muted'>{wg_sub}</small></div>"
-                f"<div class='stat'><small class='muted'>Docházka</small><div class='num'>{s['dochazka_enrolled']} / {s['bookstack_total']}</div><small class='muted'>zaregistrováno</small></div>"
-                f"<div class='stat'><small class='muted'>Microsoft 365</small><div class='num'>{s['m365_connected']} / {s['dochazka_enrolled']}</div><small class='muted'>napojeno</small></div>"
-                f"<div class='stat'><small class='muted'>Plán směn (.xlsx)</small><div class='num'>{s['plan_paired']} / {s['bookstack_total']}</div><small class='muted'>{s['plan_sheets_total']} listů</small></div>"
+                f"<div class='stat'><small class='muted'>Docházka (HPP)</small><div class='num'>{s['hpp_enrolled']} / {s['hpp_total']}</div><small class='muted'>zaregistrováno</small></div>"
+                f"<div class='stat'><small class='muted'>Microsoft 365 (HPP)</small><div class='num'>{s['hpp_m365_connected']} / {s['hpp_enrolled']}</div><small class='muted'>napojeno</small></div>"
+                f"<div class='stat'><small class='muted'>Plán směn (HPP)</small><div class='num'>{s['hpp_plan_paired']} / {s['hpp_total']}</div><small class='muted'>{s['plan_sheets_total']} listů</small></div>"
                 "</div>"
             )
 
@@ -1842,11 +1852,13 @@ def create_server(
             default_src = cfg.team.allowed_sources[0] if cfg.team.allowed_sources else "home_assistant"
             default_auth = "shared" if cfg.team.shared_auth_user_id else "own"
 
-            rows_html: list[str] = []
+            hpp_rows_html: list[str] = []
+            dpp_rows_html: list[str] = []
             for row in matrix["rows"]:
                 name_esc = html.escape(row["name"])
                 email_esc = html.escape(row["email"])
                 adm_badge = " <span class='badge ok'>Admin</span>" if row["is_admin"] else ""
+                emp_type = row.get("employment_type", "hpp")
                 user_cell = f"<strong>{name_esc}</strong>{adm_badge}<br><small class='muted'>{email_esc}</small>"
 
                 wg = row["wg"]
@@ -1866,6 +1878,30 @@ def create_server(
                     wg_cell = "<span class='badge warn'>Chybí</span>"
 
                 u = row["user"]
+                if emp_type == "dpp":
+                    dpp_actions: list[str] = []
+                    if wg:
+                        dpp_actions.append(
+                            f"<a class='btn secondary sm' href='/admin/accounts/vpn-conf?email={urllib.parse.quote(row['email'])}'>🔐 .conf</a>"
+                        )
+                    if u:
+                        dpp_actions.append(
+                            f"<a class='btn secondary sm' href='/enroll/{urllib.parse.quote(u['user_id'])}'>Profil</a>"
+                        )
+                    dpp_actions.append(
+                        "<form method='post' action='/admin/accounts/employment' style='display:inline;margin:0'>"
+                        f"<input type='hidden' name='email' value='{email_esc}'>"
+                        "<input type='hidden' name='employment_type' value='hpp'>"
+                        "<button type='submit' class='btn secondary sm' title='Přesunout do HPP'>→ HPP</button></form>"
+                    )
+                    dpp_actions_cell = "<div style='display:flex;gap:0.3rem;flex-wrap:wrap'>" + "".join(dpp_actions) + "</div>"
+                    dpp_rows_html.append(
+                        f"<tr><td>{user_cell}</td><td>{wg_cell}</td>"
+                        "<td><span class='badge'>DPP · mimo HPP výkaz</span></td>"
+                        f"<td>{dpp_actions_cell}</td></tr>"
+                    )
+                    continue
+
                 if u:
                     u_cls = "ok" if u["enabled"] else "err"
                     u_state = "Aktivní" if u["enabled"] else "Vypnuto"
@@ -1934,9 +1970,15 @@ def create_server(
                         f"<input type='hidden' name='user_id' value='{html.escape(u['user_id'])}'>"
                         f"<button type='submit' class='btn secondary sm'>{tog_label}</button></form>"
                     )
+                actions.append(
+                    "<form method='post' action='/admin/accounts/employment' style='display:inline;margin:0'>"
+                    f"<input type='hidden' name='email' value='{email_esc}'>"
+                    "<input type='hidden' name='employment_type' value='dpp'>"
+                    "<button type='submit' class='btn secondary sm' title='Přesunout do DPP'>→ DPP</button></form>"
+                )
                 actions_cell = "<div style='display:flex;gap:0.3rem;flex-wrap:wrap'>" + "".join(actions) + "</div>"
 
-                rows_html.append(
+                hpp_rows_html.append(
                     f"<tr><td>{user_cell}</td><td>{wg_cell}</td><td>{u_cell}</td>"
                     f"<td>{m365_cell}</td><td>{plan_cell}</td><td>{actions_cell}</td></tr>"
                 )
@@ -1985,16 +2027,32 @@ def create_server(
                     "<p style='margin:0'><small class='muted'>Dva uživatelé nesmí zapisovat do stejné záložky výkazu — změňte název listu na profilu.</small></p>"
                     "</div>"
                 )
+            hidden_note = (
+                f" Skrytých servisních účtů: {s['hidden_accounts']}."
+                if s.get("hidden_accounts")
+                else ""
+            )
             body = (
                 f"{conflict_html}"
                 "<div class='card'>"
                 "<h1>Správa účtů &amp; párování přístupů</h1>"
                 "<p><small class='muted'>Jednotný přehled napříč BookStack, WireGuard VPN, Docházkou, Microsoft 365 a plánem směn.</small></p>"
                 f"{stats_html}"
+                "</div>"
+                "<div id='accounts-hpp' class='card'>"
+                f"<h2>HPP zaměstnanci ({s['hpp_total']})</h2>"
                 "<div class='table-wrap'>"
                 "<table><thead><tr><th>Uživatel (BookStack)</th><th>WireGuard VPN</th><th>Docházka</th><th>M365</th><th>Plán směn</th><th>Akce</th></tr></thead>"
-                f"<tbody>{''.join(rows_html) if rows_html else '<tr><td colspan=\"6\">Zatím nejsou importované žádné BookStack účty.</td></tr>'}</tbody></table>"
+                f"<tbody>{''.join(hpp_rows_html) if hpp_rows_html else '<tr><td colspan=\"6\">Žádní HPP zaměstnanci.</td></tr>'}</tbody></table>"
                 "</div></div>"
+                "<div id='accounts-dpp' class='card'>"
+                f"<h2>DPP zaměstnanci – mimo HPP výkaz ({s['dpp_total']})</h2>"
+                "<p style='margin-top:0'><small class='muted'>U DPP jsou v Infranetu dostupné účty a VPN; HPP výkaz, plán směn i upozornění na chybějící hodiny jsou vypnuté.</small></p>"
+                "<div class='table-wrap'>"
+                "<table><thead><tr><th>Uživatel (BookStack)</th><th>WireGuard VPN</th><th>Režim</th><th>Akce</th></tr></thead>"
+                f"<tbody>{''.join(dpp_rows_html) if dpp_rows_html else '<tr><td colspan=\"4\">Žádní DPP zaměstnanci.</td></tr>'}</tbody></table>"
+                "</div></div>"
+                f"<p><small class='muted'>Výchozí rozdělení HPP/DPP se řídí podle společného plánu směn (.xlsx) a lze jej ručně přepnout.{html.escape(hidden_note)}</small></p>"
                 f"{orphan_html}"
                 f"{sync_help}"
             )
@@ -2035,6 +2093,36 @@ def create_server(
             existing = registry.get_user(uid)
             if existing is not None:
                 registry.set_enabled(uid, not existing.enabled)
+            self.send_response(HTTPStatus.SEE_OTHER)
+            self.send_header("Location", "/accounts")
+            self.end_headers()
+
+        def _handle_admin_account_employment(self) -> None:
+            sess = self._current_session()
+            if self._is_login_active() and (sess is None or not sess.get("is_admin")):
+                self._send_html(HTTPStatus.FORBIDDEN, "Přístup odepřen", "<div class='card'><h1>Přístup odepřen</h1></div>", active_nav="accounts")
+                return
+            try:
+                raw_body = self._read_body(max_bytes=4096).decode("utf-8")
+                form = urllib.parse.parse_qs(raw_body, keep_blank_values=True)
+                email_val = (form.get("email") or [""])[0].strip().lower()
+                emp_raw = (form.get("employment_type") or [""])[0].strip().lower()
+                if not email_val or emp_raw not in ("hpp", "dpp", "auto"):
+                    raise ValueError("invalid employment_type or email")
+            except (UnicodeDecodeError, ValueError):
+                self._send_html(HTTPStatus.BAD_REQUEST, "Neplatný požadavek", "<div class='card'><h1>Neplatný požadavek</h1></div>", active_nav="accounts")
+                return
+            account_meta_store.set_employment_type(email_val, None if emp_raw == "auto" else emp_raw)
+            if emp_raw in ("hpp", "dpp"):
+                for u in registry.list_users():
+                    u_email = (u.email or "").strip().lower()
+                    if u_email and (u_email == email_val or _emails_same_local(email_val, u_email)):
+                        u.employment_type = emp_raw
+                        if emp_raw == "dpp":
+                            u.calendar_enabled = False
+                        elif not u.worksheet_name.strip():
+                            u.worksheet_name = u.display_name.split()[-1] if u.display_name.strip() else u.user_id
+                        registry.save_user(u)
             self.send_response(HTTPStatus.SEE_OTHER)
             self.send_header("Location", "/accounts")
             self.end_headers()
@@ -2663,7 +2751,9 @@ def create_server(
             self._handle_admin_plan_form(message=msg)
 
         def _handle_dashboard(self) -> None:
-            users = registry.list_users()
+            all_users = registry.list_users()
+            users = [u for u in all_users if u.employment_type != "dpp"]
+            dpp_users = [u for u in all_users if u.employment_type == "dpp"]
             notice = ""
             if not cfg.team.enroll_code:
                 notice = (
@@ -2953,6 +3043,26 @@ def create_server(
             # Hide generic VPN guide when user already has VPN active/activated or sees the 1-click #vpn-activate card
             conn_card = "" if (vpn_activated or my_bundle_card) else _build_connection_card(site)
 
+            dpp_team_card = ""
+            if dpp_users:
+                dpp_dash_rows = "".join(
+                    "<tr>"
+                    f"<td><a href='/enroll/{urllib.parse.quote(u.user_id)}'><strong>{html.escape(u.display_name or u.user_id)}</strong></a>"
+                    f"{'<br><small class=\"muted\">' + html.escape(u.email) + '</small>' if u.email else ''}</td>"
+                    f"<td><code>{html.escape(u.user_id)}</code></td>"
+                    "<td><span class='badge'>DPP · mimo HPP výkaz</span></td>"
+                    "</tr>"
+                    for u in dpp_users
+                )
+                dpp_team_card = (
+                    "<div id='dpp-team' class='card'>"
+                    "<h2>DPP zaměstnanci (mimo HPP výkaz)</h2>"
+                    "<p style='margin-top:0'><small class='muted'>Pro DPP je HPP výkaz, plán směn i upozornění na chybějící hodiny vypnuté.</small></p>"
+                    "<table><thead><tr><th>Jméno</th><th>ID</th><th>Režim</th></tr></thead>"
+                    f"<tbody>{dpp_dash_rows}</tbody></table>"
+                    "</div>"
+                )
+
             body = (
                 f"{notice}"
                 f"{my_bundle_card}"
@@ -2965,6 +3075,7 @@ def create_server(
                 f"{table_html}"
                 "<p style='margin-top:1rem'><a class='btn' href='/enroll'>+ Přihlásit se do docházky</a></p>"
                 "</div>"
+                f"{dpp_team_card}"
                 f"{conn_card}"
                 f"{notif_script}"
             )
@@ -3113,6 +3224,11 @@ def create_server(
                 "<input id='user_id' name='user_id' required pattern='[a-z0-9][a-z0-9_-]{1,31}' placeholder='jan_novak'>"
                 "<label for='display_name'>Celé jméno</label>"
                 "<input id='display_name' name='display_name' placeholder='Jan Novák'>"
+                "<label for='employment_type'>Typ pracovního poměru</label>"
+                "<select id='employment_type' name='employment_type'>"
+                "<option value='hpp'>HPP (hlavní pracovní poměr – výkaz, plán směn, upozornění)</option>"
+                "<option value='dpp'>DPP (dohoda o provedení práce – mimo HPP výkaz)</option>"
+                "</select>"
                 f"{worksheet_block}"
                 f"{auth_mode_block}"
                 "<label for='source'>Detekce přítomnosti</label>"
@@ -3317,20 +3433,22 @@ def create_server(
                 self._handle_enroll_form(str(exc), status=HTTPStatus.BAD_REQUEST)
                 return
 
+            employment_type = normalize_employment_type(field("employment_type"), default="hpp")
             worksheet_name = field("worksheet_name") or field("worksheet_select")
-            if not worksheet_name:
+            if not worksheet_name and employment_type != "dpp":
                 self._handle_enroll_form("Vyplňte název listu v Excelu.", status=HTTPStatus.BAD_REQUEST)
                 return
 
-            ws_conflicts = registry.find_worksheet_conflicts(worksheet_name, exclude_user_id=user_id)
-            if ws_conflicts:
-                other_labels = ", ".join(f"{u.display_name or u.user_id} ({u.user_id})" for u in ws_conflicts)
-                self._handle_enroll_form(
-                    f"List '{worksheet_name}' už používá jiný uživatel ({other_labels}). "
-                    "Vyberte prosím svůj vlastní jedinečný list v Excelu (např. při stejném příjmení).",
-                    status=HTTPStatus.BAD_REQUEST,
-                )
-                return
+            if worksheet_name:
+                ws_conflicts = registry.find_worksheet_conflicts(worksheet_name, exclude_user_id=user_id)
+                if ws_conflicts:
+                    other_labels = ", ".join(f"{u.display_name or u.user_id} ({u.user_id})" for u in ws_conflicts)
+                    self._handle_enroll_form(
+                        f"List '{worksheet_name}' už používá jiný uživatel ({other_labels}). "
+                        "Vyberte prosím svůj vlastní jedinečný list v Excelu (např. při stejném příjmení).",
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
 
             source = field("source", "home_assistant").lower()
             if cfg.team.allowed_sources and source not in cfg.team.allowed_sources:
@@ -3416,20 +3534,23 @@ def create_server(
                 webhook_token=existing.webhook_token if existing else generate_webhook_token(),
                 worksheet_name=worksheet_name,
                 wifi_ssids=ssids,
-                bonus_hours=max(0.0, bonus_hours),
-                bonus_items=bonus_items,
+                bonus_hours=0.0 if employment_type == "dpp" else max(0.0, bonus_hours),
+                bonus_items=[] if employment_type == "dpp" else bonus_items,
                 max_hours_per_day=max(1, max_hours),
                 skip_weekends_and_holidays=skip_wh,
                 bonus_on_non_working_days=bonus_on_non_working,
-                calendar_enabled=False if auth_mode == "shared" else cfg.calendar.enabled,
+                calendar_enabled=False if (auth_mode == "shared" or employment_type == "dpp") else cfg.calendar.enabled,
                 calendar_subject=cfg.calendar.subject,
-                ideal_week=ideal_week_obj if ideal_week_obj is not None else (existing.ideal_week if existing else None),
+                ideal_week=None if employment_type == "dpp" else (ideal_week_obj if ideal_week_obj is not None else (existing.ideal_week if existing else None)),
                 mac_addresses=mac_addresses if mac_addresses else (existing.mac_addresses if existing else []),
                 nfc_tags=nfc_tags if nfc_tags else (existing.nfc_tags if existing else []),
                 ha_active_states=ha_active_states,
                 auth_mode=auth_mode,
+                employment_type=employment_type,
             )
             registry.save_user(profile)
+            if profile.email:
+                account_meta_store.set_employment_type(profile.email, employment_type)
 
             if auth_mode == "own" and cfg.auth.client_id and not cfg.auth.client_id.startswith("<"):
                 try:
@@ -3528,6 +3649,15 @@ def create_server(
             profile.bonus_hours = bonus_hours
             profile.bonus_items = bonus_items
             profile.max_hours_per_day = max_hours
+            if "employment_type" in text_fields and text_fields["employment_type"]:
+                new_emp = normalize_employment_type(text_fields["employment_type"], default=profile.employment_type)
+                profile.employment_type = new_emp
+                if new_emp == "dpp":
+                    profile.calendar_enabled = False
+                elif not profile.worksheet_name.strip():
+                    profile.worksheet_name = profile.display_name.split()[-1] if profile.display_name.strip() else profile.user_id
+                if profile.email:
+                    account_meta_store.set_employment_type(profile.email, new_emp)
             if "bonus_flags_present" in text_fields:
                 profile.bonus_on_non_working_days = bool(text_fields.get("bonus_on_non_working_days"))
                 profile.skip_weekends_and_holidays = bool(text_fields.get("skip_weekends_and_holidays"))
@@ -3898,10 +4028,40 @@ def create_server(
                 "</form></details>"
             )
 
+            emp_badge = (
+                "<span class='badge'>DPP</span>"
+                if profile.employment_type == "dpp"
+                else "<span class='badge ok'>HPP</span>"
+            )
+            if profile.employment_type == "dpp":
+                dpp_info_card = (
+                    "<div id='dpp-profile-info' class='card'>"
+                    "<h2>DPP účet – mimo HPP výkaz</h2>"
+                    "<p>U tohoto účtu je HPP výkaz (SharePoint Excel), plán pracovní doby i upozornění na chybějící hodiny vypnuté. "
+                    "V Infranetu se spravuje pouze účet a VPN.</p>"
+                    f"<form method='post' action='/enroll/{uid_q_path}/settings' style='margin-top:0.75rem'>"
+                    f"{settings_code_field}"
+                    "<input type='hidden' name='employment_type' value='hpp'>"
+                    "<button class='btn secondary' type='submit'>Přepnout zpět na HPP</button>"
+                    "</form></div>"
+                )
+                body = (
+                    f"{saved_banner}"
+                    "<div class='card'>"
+                    f"<h1>Profil: {name_esc} (<code>{uid_esc}</code>) {emp_badge}</h1>"
+                    f"<p>Režim: <strong>DPP (mimo HPP výkaz)</strong> | Zdroj: <strong>{html.escape(profile.source)}</strong></p>"
+                    "</div>"
+                    f"{dpp_info_card}"
+                    f"{presence_details}"
+                    "<p><a class='btn secondary' href='/'>← Zpět na přehled týmu</a></p>"
+                )
+                self._send_html(HTTPStatus.OK, f"Registrace {user_id}", body)
+                return
+
             body = (
                 f"{saved_banner}"
                 "<div class='card'>"
-                f"<h1>Profil: {name_esc} (<code>{uid_esc}</code>)</h1>"
+                f"<h1>Profil: {name_esc} (<code>{uid_esc}</code>) {emp_badge}</h1>"
                 f"<p>List v Excelu: <strong>{sheet_esc}</strong> | Zdroj: <strong>{html.escape(profile.source)}</strong> | "
                 f"Přípočet: <strong>{html.escape(bonus_detail_str)}</strong> | Max/den: <strong>{profile.max_hours_per_day} h</strong></p>"
                 "</div>"
@@ -3981,6 +4141,22 @@ def create_server(
             if profile is None:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "user not found"})
                 return
+            if profile.employment_type == "dpp":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "user_id": user_id,
+                        "employment_type": "dpp",
+                        "month": f"{year:04d}-{month:02d}",
+                        "has_shortfall": False,
+                        "actual_to_date_hours": 0.0,
+                        "expected_to_date_hours": 0.0,
+                        "monthly_target_hours": 0.0,
+                        "topup_total_hours": 0.0,
+                        "deficient_days": [],
+                    },
+                )
+                return
             user_cfg = build_user_config(cfg, profile, registry)
             store = AttendanceStore(registry.user_log_path(user_id))
             report = compute_monthly_shortfall(
@@ -4017,6 +4193,7 @@ def create_server(
                     "bonus_on_non_working_days": profile.bonus_on_non_working_days,
                     "skip_weekends_and_holidays": profile.skip_weekends_and_holidays,
                     "max_hours_per_day": profile.max_hours_per_day,
+                    "employment_type": profile.employment_type,
                 },
             )
 
@@ -4061,6 +4238,15 @@ def create_server(
                     if mh < 1 or mh > 24:
                         raise ValueError("max_hours_per_day musí být v rozsahu 1 až 24 h.")
                     profile.max_hours_per_day = mh
+                if "employment_type" in payload:
+                    new_emp = normalize_employment_type(payload.get("employment_type"), default=profile.employment_type)
+                    profile.employment_type = new_emp
+                    if new_emp == "dpp":
+                        profile.calendar_enabled = False
+                    elif not profile.worksheet_name.strip():
+                        profile.worksheet_name = profile.display_name.split()[-1] if profile.display_name.strip() else profile.user_id
+                    if profile.email:
+                        account_meta_store.set_employment_type(profile.email, new_emp)
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
@@ -4077,6 +4263,7 @@ def create_server(
                     "bonus_on_non_working_days": saved.bonus_on_non_working_days,
                     "skip_weekends_and_holidays": saved.skip_weekends_and_holidays,
                     "max_hours_per_day": saved.max_hours_per_day,
+                    "employment_type": saved.employment_type,
                 },
             )
 
