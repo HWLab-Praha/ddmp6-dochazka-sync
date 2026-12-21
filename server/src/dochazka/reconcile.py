@@ -7,7 +7,14 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from typing import Any
 
-from .config import AppConfig, CalendarConfig, ExcelConfig, format_bonus_detail
+from .config import (
+    AppConfig,
+    CalendarConfig,
+    ExcelConfig,
+    format_bonus_detail,
+    normalize_bonus_items,
+    resolve_bonus_hours,
+)
 from .graph_client import (
     GraphApiError,
     GraphClient,
@@ -965,6 +972,7 @@ def log_manual_work_entry(
     hours: float | None = None,
     excel_mode: str = "auto",
     bonus_hours_override: float | None = None,
+    bonus_items_override: list[dict[str, Any]] | None = None,
     note: str = "",
     ideal_week: dict[str, Any] | None = None,
     write_calendar: bool = True,
@@ -972,13 +980,25 @@ def log_manual_work_entry(
     dry_run: bool = False,
     client: GraphClient | None = None,
 ) -> dict[str, Any]:
-    """Log manual work hours from the web portal into local store, Outlook Calendar, and SharePoint Excel."""
+    """Log manual work hours (on-site physical + non-physical WFH/commute/OOO) to local store, Outlook, and Excel."""
+    items_override: list[dict[str, Any]] | None = None
+    if bonus_items_override is not None:
+        items_override = normalize_bonus_items(bonus_items_override)
     if bonus_hours_override is not None:
-        bonus_override_val = float(bonus_hours_override)
+        bonus_override_val: float | None = float(bonus_hours_override)
         if bonus_override_val < 0 or bonus_override_val > 12:
             raise ValueError("Přípočet (bonus_hours) musí být v rozsahu 0 až 12 h.")
+    elif items_override is not None:
+        bonus_override_val = resolve_bonus_hours(0.0, items_override)
+        if bonus_override_val > 12:
+            raise ValueError("Součet hodin mimo pracoviště nesmí překročit 12 h.")
     else:
         bonus_override_val = None
+
+    mode = (excel_mode or "auto").strip().lower()
+    if mode not in ("auto", "exact"):
+        mode = "auto"
+
     start_hm = _parse_time_cell(start_time) if start_time.strip() else None
     if start_hm is None:
         _planned, def_h, def_m, _span = ideal_week_day_plan(
@@ -996,26 +1016,39 @@ def log_manual_work_entry(
         end_dt = datetime.combine(target_date, time(end_hm[0], end_hm[1]))
         if end_dt <= start_dt:
             raise ValueError("Čas 'do' musí být později než čas 'od'.")
+        physical_minutes = (end_dt - start_dt).total_seconds() / 60.0
     elif hours is not None and float(hours) > 0:
         start_dt, end_dt = _clamp_window(target_date, start_hm[0], start_hm[1], float(hours))
+        physical_minutes = (end_dt - start_dt).total_seconds() / 60.0
+    elif (hours is not None and float(hours) == 0) or (not end_time.strip() and hours is None):
+        if mode == "auto" and bonus_override_val is not None and bonus_override_val > 0:
+            end_dt = start_dt
+            physical_minutes = 0.0
+        else:
+            raise ValueError(
+                "Zadejte buď čas v práci (od–do / hodiny), nebo hodiny mimo pracoviště (WFH / dojíždění / příprava)."
+            )
     else:
-        raise ValueError("Zadejte buď čas 'od' a 'do', nebo kladný počet hodin.")
+        raise ValueError(
+            "Zadejte buď čas v práci (od–do / hodiny), nebo hodiny mimo pracoviště (WFH / dojíždění / příprava)."
+        )
 
-    physical_minutes = (end_dt - start_dt).total_seconds() / 60.0
-    if physical_minutes <= 0 or physical_minutes > 24 * 60:
+    if physical_minutes < 0 or physical_minutes > 24 * 60:
         raise ValueError("Neplatný rozsah odpracovaného času.")
-
-    mode = (excel_mode or "auto").strip().lower()
-    if mode not in ("auto", "exact"):
-        mode = "auto"
 
     carryover_in = store.get_carryover_in(target_date)
     working = is_cz_working_day(target_date)
     h_name = cz_holiday_name(target_date)
 
+    effective_items: list[dict[str, Any]] = (
+        list(items_override)
+        if items_override is not None
+        else (list(cfg.hours.bonus_items) if bonus_override_val is None else [])
+    )
+
     applied_bonus = 0.0
+    step = 0.5 if float(cfg.hours.rounding_step) <= 0.5 else 1.0
     if mode == "exact":
-        step = 0.5 if float(cfg.hours.rounding_step) <= 0.5 else 1.0
         earned_exact = round(
             min(
                 float(cfg.hours.max_hours_per_day),
@@ -1047,6 +1080,38 @@ def log_manual_work_entry(
                 excel_hours=excel_h,
                 carryover_out=round(max(0.0, available - excel_h), 2),
             )
+    elif physical_minutes == 0:
+        effective_bonus_cfg = cfg.hours.bonus_hours if bonus_override_val is None else bonus_override_val
+        applied_bonus = effective_bonus_cfg if (working or cfg.hours.bonus_on_non_working_days) else 0.0
+        earned_non_phys = (
+            round_hours_step(applied_bonus, step=step, mode=cfg.hours.rounding_mode)
+            if applied_bonus > 0
+            else 0.0
+        )
+        if cfg.hours.skip_weekends_and_holidays and not working:
+            allocation = DailyExcelAllocation(
+                target_date=target_date,
+                is_working_day=False,
+                holiday_name=h_name,
+                physical_minutes=0.0,
+                earned_hours=earned_non_phys,
+                carryover_in=carryover_in,
+                excel_hours=0.0,
+                carryover_out=round(carryover_in + earned_non_phys, 2),
+            )
+        else:
+            available = round(carryover_in + earned_non_phys, 2)
+            excel_h = round(min(float(cfg.hours.max_hours_per_day), available), 2)
+            allocation = DailyExcelAllocation(
+                target_date=target_date,
+                is_working_day=working,
+                holiday_name=h_name,
+                physical_minutes=0.0,
+                earned_hours=earned_non_phys,
+                carryover_in=carryover_in,
+                excel_hours=excel_h,
+                carryover_out=round(max(0.0, available - excel_h), 2),
+            )
     else:
         effective_bonus_cfg = cfg.hours.bonus_hours if bonus_override_val is None else bonus_override_val
         applied_bonus = effective_bonus_cfg if (working or cfg.hours.bonus_on_non_working_days) else 0.0
@@ -1067,7 +1132,11 @@ def log_manual_work_entry(
     label = f"MANUAL:{clean_note}" if clean_note else "MANUAL"
     warnings: list[str] = []
 
-    if dry_run:
+    if physical_minutes == 0:
+        sessions = get_session_tuples(store.get_day(target_date))
+        if not dry_run:
+            store.save_ledger(target_date, allocation)
+    elif dry_run:
         record = store.get_day(target_date)
         sessions = sorted(get_session_tuples(record) + [(start_dt, end_dt, label)], key=lambda x: x[0])
     else:
@@ -1075,9 +1144,12 @@ def log_manual_work_entry(
         store.save_ledger(target_date, allocation)
         sessions = get_session_tuples(record)
 
+    # Strictly physical-only Outlook Calendar (WFH / commute / OOO NEVER go to Outlook)
     calendar_status = "skipped"
     calendar_event_id: str | None = None
-    if write_calendar and cfg.calendar.enabled:
+    if physical_minutes == 0:
+        calendar_status = "skipped_non_physical"
+    elif write_calendar and cfg.calendar.enabled:
         if client is None:
             calendar_status = "not_connected"
             warnings.append("Microsoft 365 není připojen – zápis do Outlook kalendáře přeskočen (uloženo lokálně).")
@@ -1130,10 +1202,11 @@ def log_manual_work_entry(
                     warnings.append(f"V listu '{cfg.excel.worksheet_name}' nebyl nalezen řádek pro {target_date.isoformat()}.")
                 else:
                     note_parts = [clean_note] if clean_note else []
-                    note_parts.append(f"Ruční zápis ({start_dt.strftime('%H:%M')}–{end_dt.strftime('%H:%M')})")
+                    if physical_minutes > 0:
+                        note_parts.append(f"V práci ({start_dt.strftime('%H:%M')}–{end_dt.strftime('%H:%M')})")
                     if applied_bonus > 0:
-                        if bonus_override_val is None and cfg.hours.bonus_items:
-                            note_parts.append(f"přípočet {format_bonus_detail(applied_bonus, cfg.hours.bonus_items)}")
+                        if effective_items:
+                            note_parts.append(f"mimo pracoviště {format_bonus_detail(applied_bonus, effective_items)}")
                         else:
                             note_parts.append(f"přípočet +{applied_bonus:g} h")
                     if allocation.carryover_out > 0:
@@ -1163,22 +1236,45 @@ def log_manual_work_entry(
             calendar_event_id=calendar_event_id,
         )
 
+    summary_parts: list[str] = []
+    if physical_minutes == 0:
+        summary_parts.append("Outlook beze změny (jen práce mimo pracoviště)")
+    elif calendar_status in ("updated", "dry_run"):
+        phys_clean = clean_hours_number(physical_minutes / 60.0)
+        summary_parts.append(f"Outlook {start_dt.strftime('%H:%M')}–{end_dt.strftime('%H:%M')} ({phys_clean:g} h)")
+    elif calendar_status == "not_connected":
+        summary_parts.append("Outlook čeká na připojení M365")
+
+    excel_clean = clean_hours_number(allocation.excel_hours)
+    carry_clean = clean_hours_number(allocation.carryover_out)
+    if excel_clean > 0:
+        ex_txt = f"Výkaz {excel_clean:g} h"
+        if carry_clean > 0:
+            ex_txt += f" (přenos +{carry_clean:g} h)"
+        summary_parts.append(ex_txt)
+    elif carry_clean > 0:
+        summary_parts.append(f"Přeneseno +{carry_clean:g} h na další pracovní den")
+
+    summary_text = " · ".join(summary_parts) if summary_parts else "Uloženo."
+
     return {
         "ok": True,
         "date": target_date.isoformat(),
         "is_working_day": working,
-        "start": start_dt.strftime("%H:%M"),
-        "end": end_dt.strftime("%H:%M"),
+        "start": start_dt.strftime("%H:%M") if physical_minutes > 0 else "",
+        "end": end_dt.strftime("%H:%M") if physical_minutes > 0 else "",
         "physical_minutes": round(physical_minutes, 1),
         "physical_hours": round(physical_minutes / 60.0, 2),
         "excel_mode": mode,
         "bonus_hours_applied": round(applied_bonus, 2),
-        "excel_hours": clean_hours_number(allocation.excel_hours),
+        "bonus_items_applied": effective_items,
+        "excel_hours": excel_clean,
         "carryover_in": clean_hours_number(allocation.carryover_in),
-        "carryover_out": clean_hours_number(allocation.carryover_out),
+        "carryover_out": carry_clean,
         "calendar_status": calendar_status,
         "excel_status": excel_status,
         "excel_row": excel_row,
+        "summary_text": summary_text,
         "warnings": warnings,
         "dry_run": dry_run,
     }

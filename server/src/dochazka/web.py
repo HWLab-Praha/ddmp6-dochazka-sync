@@ -875,6 +875,13 @@ def _page_shell(
     details.card summary, details.adv summary {{ cursor: pointer; list-style-position: inside; }}
     details.adv {{ margin-top: 1rem; padding: 0.75rem 1rem; border: 1px dashed var(--border); border-radius: 8px; background: var(--surface-alt); }}
     .table-wrap {{ overflow-x: auto; }}
+    .status-msg {{ display: none; margin-top: 0.75rem; padding: 0.65rem 0.9rem; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-alt); font-size: 0.92rem; }}
+    .status-msg.show {{ display: block; }}
+    .status-msg.ok {{ background: #00A95D1A; border-color: var(--hw-green); color: var(--text); }}
+    .status-msg.warn {{ background: #FBB14224; border-color: var(--hw-orange); color: var(--text); }}
+    .status-msg.err {{ background: #EE40371A; border-color: var(--hw-red); color: var(--text); }}
+    .sec-label {{ display: block; margin: 0.85rem 0 0.25rem; font-family: var(--font-head); font-size: 0.84rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }}
+    .live-preview {{ margin-top: 0.75rem; padding: 0.55rem 0.85rem; border-radius: 8px; background: var(--surface-alt); border-left: 3px solid var(--hw-red); font-size: 0.9rem; }}
     small.muted {{ color: var(--muted); }}
     code {{ background: var(--surface-alt); padding: 0.08rem 0.32rem; border-radius: 4px; font-size: 0.88em; }}
   </style>
@@ -2726,16 +2733,35 @@ def create_server(
                 "</script>"
             )
 
+            site = self._site_config()
+            sess = self._current_session()
+            my_wg = self._find_my_wg_profile(sess)
+
             enabled_users = [u for u in users if u.enabled]
             quick_log_card = ""
             if enabled_users:
+                # Pre-select the signed-in user in the quick-log dropdown if matched
+                default_u = enabled_users[0]
+                if sess is not None:
+                    sess_email = str(sess.get("email") or "").strip().lower()
+                    sess_name = normalize_match_key(str(sess.get("name") or ""))
+                    for cand_u in enabled_users:
+                        if sess_email and cand_u.email and (
+                            cand_u.email.lower() == sess_email or _emails_same_local(sess_email, cand_u.email)
+                        ):
+                            default_u = cand_u
+                            break
+                        if sess_name and len(sess_name.split()) >= 2 and normalize_match_key(cand_u.display_name) == sess_name:
+                            default_u = cand_u
+                            break
+
                 user_opts = "".join(
-                    f"<option value='{html.escape(u.user_id)}'>{html.escape(u.display_name or u.user_id)} ({html.escape(u.worksheet_name)})</option>"
+                    f"<option value='{html.escape(u.user_id)}'{' selected' if u.user_id == default_u.user_id else ''}>"
+                    f"{html.escape(u.display_name or u.user_id)} ({html.escape(u.worksheet_name)})</option>"
                     for u in enabled_users
                 )
-                first_u = enabled_users[0]
                 planned_h, start_h, start_m, _span = ideal_week_day_plan(
-                    first_u.ideal_week,
+                    default_u.ideal_week,
                     today,
                     default_hours=8.0,
                     default_start_hour=cfg.hours.default_start_hour,
@@ -2744,6 +2770,7 @@ def create_server(
                 dur_h = planned_h if planned_h > 0 else 8.0
                 end_total_m = min(23 * 60 + 59, start_h * 60 + start_m + int(round(dur_h * 60)))
                 def_end = f"{end_total_m // 60:02d}:{end_total_m % 60:02d}"
+                def_split = _split_bonus_for_form(default_u.bonus_hours, default_u.bonus_items)
                 secret_block = (
                     ""
                     if self._is_login_active()
@@ -2752,77 +2779,80 @@ def create_server(
                 ql_user_meta_js = json.dumps(
                     {
                         u.user_id: {
-                            "bonus": u.bonus_hours,
+                            "split": _split_bonus_for_form(u.bonus_hours, u.bonus_items),
                             "max": u.max_hours_per_day,
-                            "detail": format_bonus_detail(u.bonus_hours, u.bonus_items),
+                            "step": cfg.hours.rounding_step,
                         }
                         for u in enabled_users
                     },
                     ensure_ascii=False,
                 )
-                first_bonus_lbl = format_bonus_detail(first_u.bonus_hours, first_u.bonus_items)
                 quick_log_card = (
                     "<div id='quick-log' class='card'>"
-                    "<h2>⚡ Rychlý zápis hodin (Outlook + Excel)</h2>"
+                    "<h2>⚡ Zapsat docházku</h2>"
+                    "<span class='sec-label'>V práci (zapíše se do Outlook kalendáře i do výkazu)</span>"
                     "<div class='grid'>"
                     f"<div><label for='ql-user'>Zaměstnanec</label><select id='ql-user'>{user_opts}</select></div>"
                     f"<div><label for='ql-date'>Datum</label><input id='ql-date' type='date' value='{today.isoformat()}'></div>"
                     f"<div><label for='ql-start'>Od</label><input id='ql-start' type='time' value='{def_start}'></div>"
                     f"<div><label for='ql-end'>Do</label><input id='ql-end' type='time' value='{def_end}'></div>"
-                    "<div><label for='ql-hours'>Nebo hodiny</label><input id='ql-hours' type='number' step='0.5' min='0.5' max='24' placeholder='např. 6'></div>"
-                    "<div><label for='ql-mode'>Režim výkazu</label><select id='ql-mode'>"
-                    f"<option id='ql-auto-opt' value='auto'>Auto ({html.escape(first_bonus_lbl)}, max {first_u.max_hours_per_day} h, přenos)</option>"
-                    "<option value='exact'>Přesné hodiny (bez +bonus)</option>"
-                    "</select></div>"
-                    f"<div><label for='ql-bonus'>Přípočet / bonus (h)</label><input id='ql-bonus' type='number' step='0.25' min='0' max='12' value='{first_u.bonus_hours:g}'></div>"
+                    "<div><label for='ql-hours'>Nebo hodiny v práci</label><input id='ql-hours' type='number' step='0.5' min='0' max='24' placeholder='0 = jen mimo prac.'></div>"
+                    "</div>"
+                    "<span class='sec-label'>Mimo pracoviště (zapíše se jen do výkazu, NE do Outlooku)</span>"
+                    "<div class='grid'>"
+                    f"<div><label for='ql-wfh'>Práce z domova / WFH (h)</label><input id='ql-wfh' type='number' step='0.25' min='0' max='12' value='{def_split['wfh']:g}'></div>"
+                    f"<div><label for='ql-commute'>Dojíždění / commute (h)</label><input id='ql-commute' type='number' step='0.25' min='0' max='12' value='{def_split['commute']:g}'></div>"
+                    f"<div><label for='ql-ooo'>Mimo pracoviště / příprava (h)</label><input id='ql-ooo' type='number' step='0.25' min='0' max='12' value='{def_split['ooo']:g}'></div>"
+                    f"<div><label for='ql-other'>Jiné (h)</label><input id='ql-other' type='number' step='0.25' min='0' max='12' value='{def_split['custom_hours']:g}'></div>"
                     "</div>"
                     "<div class='grid'>"
                     "<div><label for='ql-note'>Poznámka (nepovinné)</label><input id='ql-note' placeholder='např. kroužek, příprava'></div>"
                     f"{secret_block}"
                     "</div>"
-                    "<div class='checks'>"
-                    "<label><input id='ql-cal' type='checkbox' checked> Osobní Outlook kalendář</label>"
-                    "<label><input id='ql-xls' type='checkbox' checked> SharePoint výkaz práce</label>"
-                    "</div>"
-                    "<p style='display:flex;gap:0.5rem;flex-wrap:wrap;margin-top:0.9rem'>"
-                    "<button id='ql-dry-btn' class='btn secondary' type='button'>Náhled (dry-run)</button>"
-                    "<button id='ql-save-btn' class='btn' type='button'>Zapsat hodiny</button>"
+                    "<div id='ql-preview' class='live-preview'></div>"
+                    "<p style='margin-top:0.9rem;margin-bottom:0'>"
+                    "<button id='ql-save-btn' class='btn' type='button'>⚡ Zapsat docházku</button>"
                     "</p>"
-                    "<pre id='ql-out' style='display:none'></pre>"
+                    "<div id='ql-out' class='status-msg'></div>"
                     "</div>"
                     "<script>"
                     "(function(){"
-                    f"const USER_HOURS={ql_user_meta_js};"
+                    f"const USER_META={ql_user_meta_js};"
+                    f"const STEP={cfg.hours.rounding_step};"
                     "const uSel=document.getElementById('ql-user');"
-                    "const bEl=document.getElementById('ql-bonus');"
-                    "const mEl=document.getElementById('ql-mode');"
-                    "const aOpt=document.getElementById('ql-auto-opt');"
-                    "function syncUserMeta(){const info=USER_HOURS[uSel.value];if(!info)return;if(bEl)bEl.value=info.bonus;if(aOpt)aOpt.textContent='Auto ('+info.detail+', max '+info.max+' h, přenos)';}"
-                    "function syncMode(){if(bEl&&mEl)bEl.disabled=(mEl.value==='exact');}"
-                    "if(uSel)uSel.addEventListener('change',syncUserMeta);"
-                    "if(mEl)mEl.addEventListener('change',syncMode);"
-                    "syncMode();"
+                    "const sEl=document.getElementById('ql-start');"
+                    "const eEl=document.getElementById('ql-end');"
+                    "const hEl=document.getElementById('ql-hours');"
+                    "const wfhEl=document.getElementById('ql-wfh');"
+                    "const comEl=document.getElementById('ql-commute');"
+                    "const oooEl=document.getElementById('ql-ooo');"
+                    "const othEl=document.getElementById('ql-other');"
+                    "const pv=document.getElementById('ql-preview');"
+                    "const out=document.getElementById('ql-out');"
                     "const sec=document.getElementById('ql-secret');"
+                    "function num(el){if(!el)return 0;const v=parseFloat((el.value||'').replace(',','.'));return v>0?v:0;}"
+                    "function physHours(){const hrRaw=hEl?hEl.value.trim():'';if(hrRaw!==''){const v=parseFloat(hrRaw.replace(',','.'));return v>=0?v:0;}if(!sEl||!eEl||!sEl.value||!eEl.value)return 0;const [sh,sm]=sEl.value.split(':').map(Number);const [eh,em]=eEl.value.split(':').map(Number);const d=(eh*60+em-(sh*60+sm))/60;return d>0?d:0;}"
+                    "function rnd(x){return Math.floor(x/STEP+0.5)*STEP;}"
+                    "function updPrev(){const info=USER_META[uSel.value]||{max:12};const p=physHours();const off=num(wfhEl)+num(comEl)+num(oooEl)+num(othEl);const tot=rnd(p+off);const cal=p>0?(Math.round(p*100)/100+' h ('+sEl.value+'–'+eEl.value+')'):'nic (jen mimo pracoviště)';const over=tot>info.max?' · přenos +'+(Math.round((tot-info.max)*100)/100)+' h':'';pv.textContent='Outlook: '+cal+'  |  Výkaz: '+Math.min(info.max,tot)+' h'+over;}"
+                    "function syncUser(){const info=USER_META[uSel.value];if(!info)return;const sp=info.split||{};if(wfhEl)wfhEl.value=sp.wfh||0;if(comEl)comEl.value=sp.commute||0;if(oooEl)oooEl.value=sp.ooo||0;if(othEl)othEl.value=sp.custom_hours||0;updPrev();}"
+                    "for(const el of [sEl,eEl,hEl,wfhEl,comEl,oooEl,othEl]){if(el)el.addEventListener('input',updPrev);}"
+                    "if(uSel)uSel.addEventListener('change',syncUser);"
+                    "updPrev();"
                     "try{const s=sessionStorage.getItem('ds_secret');if(s&&sec)sec.value=s;}catch(e){}"
                     "if(sec)sec.addEventListener('change',()=>{try{sessionStorage.setItem('ds_secret',sec.value);}catch(e){}});"
-                    "async function sendLog(dry){const out=document.getElementById('ql-out');out.style.display='block';out.textContent='Ukládám...';"
-                    "const uid=document.getElementById('ql-user').value;"
-                    "const hrsRaw=document.getElementById('ql-hours').value.trim();"
-                    "const bRaw=(bEl&&!bEl.disabled)?bEl.value.trim():'';"
-                    "const body={date:document.getElementById('ql-date').value,start_time:document.getElementById('ql-start').value,end_time:hrsRaw?'':document.getElementById('ql-end').value,hours:hrsRaw?parseFloat(hrsRaw):null,excel_mode:document.getElementById('ql-mode').value,bonus_hours:bRaw!==''?parseFloat(bRaw.replace(',','.')):null,note:document.getElementById('ql-note').value,write_calendar:document.getElementById('ql-cal').checked,write_excel:document.getElementById('ql-xls').checked,dry_run:dry};"
+                    "function showMsg(cls,text){out.className='status-msg show '+cls;out.textContent=text;}"
+                    "document.getElementById('ql-save-btn').addEventListener('click',async()=>{showMsg('','Ukládám docházku…');"
+                    "const uid=uSel.value;const hrRaw=hEl.value.trim();"
+                    "const body={date:document.getElementById('ql-date').value,start_time:sEl.value,end_time:hrRaw!==''?'':eEl.value,hours:hrRaw!==''?parseFloat(hrRaw.replace(',','.')):null,wfh_hours:num(wfhEl),commute_hours:num(comEl),ooo_hours:num(oooEl),other_hours:num(othEl),note:document.getElementById('ql-note').value,write_calendar:true,write_excel:true,dry_run:false};"
                     "const h={'Content-Type':'application/json'};const tok=sec?sec.value.trim():'';if(tok)h['Authorization']='Bearer '+tok;"
                     "try{const r=await fetch('/api/users/'+encodeURIComponent(uid)+'/log-hours',{method:'POST',headers:h,body:JSON.stringify(body)});"
-                    "const d=await r.json();out.textContent='HTTP '+r.status+'\\n'+JSON.stringify(d,null,2);"
-                    "if(!dry&&r.ok){setTimeout(()=>location.reload(),1500);}}catch(e){out.textContent='Chyba: '+e;}}"
-                    "document.getElementById('ql-dry-btn').addEventListener('click',()=>sendLog(true));"
-                    "document.getElementById('ql-save-btn').addEventListener('click',()=>sendLog(false));"
+                    "const d=await r.json();if(!r.ok){showMsg('err','Chyba: '+(d.error||'Nepodařilo se uložit.'));return;}"
+                    "const warn=(d.warnings&&d.warnings.length)?(' · ⚠ '+d.warnings[0]):'';"
+                    "showMsg(warn?'warn':'ok','✓ '+(d.summary_text||'Uloženo.')+warn);"
+                    "setTimeout(()=>location.reload(),1400);}catch(e){showMsg('err','Chyba připojení: '+e);}});"
                     "})();"
                     "</script>"
                 )
-
-            site = self._site_config()
-            sess = self._current_session()
-            my_wg = self._find_my_wg_profile(sess)
             vpn_active = self._is_request_via_vpn(my_wg, site)
             client_ip = self._client_ip()
 
@@ -3627,6 +3657,14 @@ def create_server(
                 else "<p><span class='badge ok'>Všechny pracovní dny k dnešku splňují minimum.</span></p>"
             )
             uid_q = urllib.parse.quote(user_id)
+            secret_input_html = (
+                ""
+                if self._is_login_active()
+                else (
+                    "<label for='action-secret'>Zvací kód týmu / osobní webhook token (nutný pro zápis)</label>"
+                    "<input id='action-secret' type='password' autocomplete='off' placeholder='TEAM_ENROLL_CODE nebo webhook token'>"
+                )
+            )
             topup_card = (
                 "<div id='topup' class='card' style='border-color:" + ("#F79420" if shortfall["has_shortfall"] else "#00A95D") + "'>"
                 f"<h2>Měsíční minimum hodin ({html.escape(cur_month)})</h2>"
@@ -3635,27 +3673,23 @@ def create_server(
                 f"Fond měsíce: <strong>{shortfall['monthly_target_hours']:g} h</strong> | "
                 f"K dorovnání: <strong>+{shortfall['topup_total_hours']:g} h</strong></p>"
                 f"{def_table}"
-                "<label for='action-secret'>Zvací kód týmu / osobní webhook token (nutný pro zápis)</label>"
-                "<input id='action-secret' type='password' autocomplete='off' placeholder='TEAM_ENROLL_CODE nebo webhook token'>"
-                "<p style='display:flex;flex-wrap:wrap;gap:0.5rem;margin-top:0.8rem'>"
-                "<button id='notif-btn' class='btn secondary' type='button'>🔔 Zapnout upozornění v prohlížeči</button>"
-                "<button id='topup-dry-btn' class='btn secondary' type='button'>Náhled dorovnání (dry-run)</button>"
+                f"{secret_input_html}"
+                "<p style='display:flex;flex-wrap:wrap;gap:0.5rem;margin-top:0.8rem;margin-bottom:0'>"
                 f"<button id='topup-run-btn' class='btn' type='button'>⚡ Dorovnat chybějící dny (+{shortfall['topup_total_hours']:g} h)</button>"
+                "<button id='notif-btn' class='btn secondary' type='button'>🔔 Upozornění v prohlížeči</button>"
                 "</p>"
-                "<pre id='topup-out' style='display:none'></pre>"
+                "<div id='topup-out' class='status-msg'></div>"
                 "</div>"
             )
             cal_card = (
                 "<details id='calendar-sync' class='card'><summary>Zpětný zápis do Outlook kalendáře &amp; kontrola duplicit</summary>"
                 f"<p><small class='muted'>Zpracuje celý rok <strong>{today.year}</strong> najednou "
                 f"(od <code>{today.year}-01-01</code> do <code>{today.year}-12-31</code>).</small></p>"
-                "<p style='display:flex;flex-wrap:wrap;gap:0.5rem;margin-top:0.8rem'>"
-                "<button id='bf-dry-btn' class='btn secondary' type='button'>Náhled zpětného zápisu z Excelu</button>"
+                "<p style='display:flex;flex-wrap:wrap;gap:0.5rem;margin-top:0.8rem;margin-bottom:0'>"
                 "<button id='bf-run-btn' class='btn' type='button'>Zapsat dny z výkazu do Outlooku</button>"
-                "<button id='ded-dry-btn' class='btn secondary' type='button'>Zkontrolovat duplicity</button>"
                 "<button id='ded-run-btn' class='btn secondary' type='button'>Smazat nalezené duplicity</button>"
                 "</p>"
-                "<pre id='cal-out' style='display:none'></pre>"
+                "<div id='cal-out' class='status-msg'></div>"
                 "</details>"
             )
             planned_d, start_dh, start_dm, _dspan = ideal_week_day_plan(
@@ -3668,32 +3702,30 @@ def create_server(
             dur_dm = min(23 * 60 + 59, start_dh * 60 + start_dm + int(round((planned_d if planned_d > 0 else 8.0) * 60)))
             def_ed = f"{dur_dm // 60:02d}:{dur_dm % 60:02d}"
             bonus_detail_str = format_bonus_detail(profile.bonus_hours, profile.bonus_items)
+            lh_split = _split_bonus_for_form(profile.bonus_hours, profile.bonus_items)
             manual_card = (
                 "<div id='log-hours' class='card'>"
-                "<h2>⚡ Zapsat hodiny za den (Outlook + Excel)</h2>"
+                "<h2>⚡ Zapsat docházku</h2>"
+                "<span class='sec-label'>V práci (zapíše se do Outlook kalendáře i do výkazu)</span>"
                 "<div class='grid'>"
                 f"<div><label for='lh-date'>Datum</label><input id='lh-date' type='date' value='{today.isoformat()}'></div>"
                 f"<div><label for='lh-start'>Od</label><input id='lh-start' type='time' value='{def_sd}'></div>"
                 f"<div><label for='lh-end'>Do</label><input id='lh-end' type='time' value='{def_ed}'></div>"
-                "<div><label for='lh-hours'>Nebo hodiny</label><input id='lh-hours' type='number' step='0.5' min='0.5' max='24' placeholder='např. 6'></div>"
+                "<div><label for='lh-hours'>Nebo hodiny v práci</label><input id='lh-hours' type='number' step='0.5' min='0' max='24' placeholder='0 = jen mimo prac.'></div>"
                 "</div>"
+                "<span class='sec-label'>Mimo pracoviště (zapíše se jen do výkazu, NE do Outlooku)</span>"
                 "<div class='grid'>"
-                "<div><label for='lh-mode'>Režim výkazu</label><select id='lh-mode'>"
-                f"<option value='auto'>Auto ({html.escape(bonus_detail_str)}, max {profile.max_hours_per_day} h, přenos)</option>"
-                "<option value='exact'>Přesné hodiny (bez +bonus)</option>"
-                "</select></div>"
-                f"<div><label for='lh-bonus'>Přípočet / bonus (h)</label><input id='lh-bonus' type='number' step='0.25' min='0' max='12' value='{profile.bonus_hours:g}'></div>"
-                "<div><label for='lh-note'>Poznámka</label><input id='lh-note' placeholder='volitelná poznámka'></div>"
+                f"<div><label for='lh-wfh'>Práce z domova / WFH (h)</label><input id='lh-wfh' type='number' step='0.25' min='0' max='12' value='{lh_split['wfh']:g}'></div>"
+                f"<div><label for='lh-commute'>Dojíždění / commute (h)</label><input id='lh-commute' type='number' step='0.25' min='0' max='12' value='{lh_split['commute']:g}'></div>"
+                f"<div><label for='lh-ooo'>Mimo pracoviště / příprava (h)</label><input id='lh-ooo' type='number' step='0.25' min='0' max='12' value='{lh_split['ooo']:g}'></div>"
+                f"<div><label for='lh-other'>Jiné (h)</label><input id='lh-other' type='number' step='0.25' min='0' max='12' value='{lh_split['custom_hours']:g}'></div>"
                 "</div>"
-                "<div class='checks'>"
-                "<label><input id='lh-cal' type='checkbox' checked> Osobní Outlook kalendář</label>"
-                "<label><input id='lh-xls' type='checkbox' checked> SharePoint výkaz práce</label>"
-                "</div>"
-                "<p style='display:flex;gap:0.5rem;flex-wrap:wrap;margin-top:0.8rem'>"
-                "<button id='lh-dry-btn' class='btn secondary' type='button'>Náhled (dry-run)</button>"
-                "<button id='lh-save-btn' class='btn' type='button'>Zapsat hodiny</button>"
+                "<div><label for='lh-note'>Poznámka (nepovinné)</label><input id='lh-note' placeholder='volitelná poznámka'></div>"
+                "<div id='lh-preview' class='live-preview'></div>"
+                "<p style='margin-top:0.9rem;margin-bottom:0'>"
+                "<button id='lh-save-btn' class='btn' type='button'>⚡ Zapsat docházku</button>"
                 "</p>"
-                "<pre id='lh-out' style='display:none'></pre>"
+                "<div id='lh-out' class='status-msg'></div>"
                 "</div>"
             )
             presence_details = (
@@ -3721,37 +3753,40 @@ def create_server(
                 f"const UID={json.dumps(user_id)};"
                 f"const MONTH={json.dumps(cur_month)};"
                 f"const YEAR={today.year};"
+                f"const MAX_H={profile.max_hours_per_day};"
+                f"const STEP={cfg.hours.rounding_step};"
                 "const secEl=document.getElementById('action-secret');"
                 "try{const saved=sessionStorage.getItem('ds_secret');if(saved&&secEl)secEl.value=saved;}catch(e){}"
                 "if(secEl)secEl.addEventListener('change',()=>{try{sessionStorage.setItem('ds_secret',secEl.value);}catch(e){}});"
                 "function getHeaders(){const h={'Content-Type':'application/json'};const s=secEl?secEl.value.trim():'';if(s)h['Authorization']='Bearer '+s;return h;}"
-                "function show(el,obj){el.style.display='block';el.textContent=typeof obj==='string'?obj:JSON.stringify(obj,null,2);}"
-                "async function callApi(url,body,outEl,reloadOnOk){show(outEl,'Pracuji...');try{const r=await fetch(url,{method:'POST',headers:getHeaders(),body:JSON.stringify(body)});const d=await r.json();show(outEl,'HTTP '+r.status+'\\n'+JSON.stringify(d,null,2));if(reloadOnOk&&r.ok&&!body.dry_run&&body.apply!==false){setTimeout(()=>location.reload(),1500);}}catch(e){show(outEl,'Chyba: '+e);}}"
+                "function showMsg(el,cls,text){if(!el)return;el.className='status-msg show '+cls;el.textContent=text;}"
+                "async function callSimple(url,body,outEl,fmtOk,reloadOnOk){showMsg(outEl,'','Pracuji…');try{const r=await fetch(url,{method:'POST',headers:getHeaders(),body:JSON.stringify(body)});const d=await r.json();if(!r.ok){showMsg(outEl,'err','Chyba: '+(d.error||'Požadavek selhal.'));return;}const msg=fmtOk(d);const w=(d.warnings&&d.warnings.length)?(' · ⚠ '+d.warnings[0]):'';showMsg(outEl,w?'warn':'ok',msg+w);if(reloadOnOk){setTimeout(()=>location.reload(),1400);}}catch(e){showMsg(outEl,'err','Chyba připojení: '+e);}}"
                 "const nb=document.getElementById('notif-btn');"
-                "if(nb)nb.addEventListener('click',async()=>{if(!('Notification' in window)){show(document.getElementById('topup-out'),'Prohlížeč nepodporuje Notification API.');return;}const p=await Notification.requestPermission();show(document.getElementById('topup-out'),'Stav oprávnění upozornění: '+p);});"
-                "const td=document.getElementById('topup-dry-btn');"
+                "if(nb)nb.addEventListener('click',async()=>{if(!('Notification' in window)){showMsg(document.getElementById('topup-out'),'warn','Prohlížeč nepodporuje upozornění.');return;}const p=await Notification.requestPermission();showMsg(document.getElementById('topup-out'),p==='granted'?'ok':'warn',p==='granted'?'✓ Upozornění v prohlížeči jsou zapnutá.':'Upozornění nebyla povolena.');});"
                 "const tr=document.getElementById('topup-run-btn');"
                 "const to=document.getElementById('topup-out');"
-                "if(td)td.addEventListener('click',()=>callApi('/api/users/'+encodeURIComponent(UID)+'/topup',{month:MONTH,dry_run:true},to,false));"
-                "if(tr)tr.addEventListener('click',()=>callApi('/api/users/'+encodeURIComponent(UID)+'/topup',{month:MONTH,dry_run:false},to,true));"
+                "if(tr)tr.addEventListener('click',()=>callSimple('/api/users/'+encodeURIComponent(UID)+'/topup',{month:MONTH,dry_run:false},to,(d)=>'✓ Dorovnáno '+d.topped_up_days+' dní (+'+d.total_added_hours+' h).',true));"
                 "const co=document.getElementById('cal-out');"
-                "const bd=document.getElementById('bf-dry-btn');"
                 "const br=document.getElementById('bf-run-btn');"
-                "const dd=document.getElementById('ded-dry-btn');"
                 "const dr=document.getElementById('ded-run-btn');"
-                "if(bd)bd.addEventListener('click',()=>callApi('/api/users/'+encodeURIComponent(UID)+'/backfill-calendar',{year:YEAR,dry_run:true},co,false));"
-                "if(br)br.addEventListener('click',()=>callApi('/api/users/'+encodeURIComponent(UID)+'/backfill-calendar',{year:YEAR,dry_run:false},co,false));"
-                "if(dd)dd.addEventListener('click',()=>callApi('/api/users/'+encodeURIComponent(UID)+'/dedupe-calendar',{year:YEAR,apply:false},co,false));"
-                "if(dr)dr.addEventListener('click',()=>callApi('/api/users/'+encodeURIComponent(UID)+'/dedupe-calendar',{year:YEAR,apply:true},co,false));"
+                "if(br)br.addEventListener('click',()=>callSimple('/api/users/'+encodeURIComponent(UID)+'/backfill-calendar',{year:YEAR,dry_run:false},co,(d)=>'✓ Outlook doplněn: vytvořeno '+d.created+', přeskočeno '+(d.skipped_existing+d.skipped_duplicate)+'.',false));"
+                "if(dr)dr.addEventListener('click',()=>callSimple('/api/users/'+encodeURIComponent(UID)+'/dedupe-calendar',{year:YEAR,apply:true},co,(d)=>'✓ Kontrola duplicit: nalezeno '+d.duplicate_groups+' skupin, smazáno '+d.deleted+'.',false));"
                 "const lo=document.getElementById('lh-out');"
-                "const lhMode=document.getElementById('lh-mode');"
-                "const lhBonus=document.getElementById('lh-bonus');"
-                "if(lhMode&&lhBonus){const syncLh=()=>{lhBonus.disabled=(lhMode.value==='exact');};lhMode.addEventListener('change',syncLh);syncLh();}"
-                "function lhPayload(dry){const hr=document.getElementById('lh-hours').value.trim();const br=(lhBonus&&!lhBonus.disabled)?lhBonus.value.trim():'';return {date:document.getElementById('lh-date').value,start_time:document.getElementById('lh-start').value,end_time:hr?'':document.getElementById('lh-end').value,hours:hr?parseFloat(hr):null,excel_mode:document.getElementById('lh-mode').value,bonus_hours:br!==''?parseFloat(br.replace(',','.')):null,note:document.getElementById('lh-note').value,write_calendar:document.getElementById('lh-cal').checked,write_excel:document.getElementById('lh-xls').checked,dry_run:dry};}"
-                "const lhd=document.getElementById('lh-dry-btn');"
+                "const sEl=document.getElementById('lh-start');"
+                "const eEl=document.getElementById('lh-end');"
+                "const hEl=document.getElementById('lh-hours');"
+                "const wfhEl=document.getElementById('lh-wfh');"
+                "const comEl=document.getElementById('lh-commute');"
+                "const oooEl=document.getElementById('lh-ooo');"
+                "const othEl=document.getElementById('lh-other');"
+                "const pv=document.getElementById('lh-preview');"
+                "function num(el){if(!el)return 0;const v=parseFloat((el.value||'').replace(',','.'));return v>0?v:0;}"
+                "function physH(){const hrRaw=hEl?hEl.value.trim():'';if(hrRaw!==''){const v=parseFloat(hrRaw.replace(',','.'));return v>=0?v:0;}if(!sEl||!eEl||!sEl.value||!eEl.value)return 0;const [sh,sm]=sEl.value.split(':').map(Number);const [eh,em]=eEl.value.split(':').map(Number);const d=(eh*60+em-(sh*60+sm))/60;return d>0?d:0;}"
+                "function updPv(){if(!pv)return;const p=physH();const off=num(wfhEl)+num(comEl)+num(oooEl)+num(othEl);const tot=Math.floor((p+off)/STEP+0.5)*STEP;const cal=p>0?(Math.round(p*100)/100+' h ('+sEl.value+'–'+eEl.value+')'):'nic (jen mimo pracoviště)';const over=tot>MAX_H?' · přenos +'+(Math.round((tot-MAX_H)*100)/100)+' h':'';pv.textContent='Outlook: '+cal+'  |  Výkaz: '+Math.min(MAX_H,tot)+' h'+over;}"
+                "for(const el of [sEl,eEl,hEl,wfhEl,comEl,oooEl,othEl]){if(el)el.addEventListener('input',updPv);}"
+                "updPv();"
                 "const lhs=document.getElementById('lh-save-btn');"
-                "if(lhd)lhd.addEventListener('click',()=>callApi('/api/users/'+encodeURIComponent(UID)+'/log-hours',lhPayload(true),lo,false));"
-                "if(lhs)lhs.addEventListener('click',()=>callApi('/api/users/'+encodeURIComponent(UID)+'/log-hours',lhPayload(false),lo,true));"
+                "if(lhs)lhs.addEventListener('click',()=>{const hr=hEl.value.trim();const body={date:document.getElementById('lh-date').value,start_time:sEl.value,end_time:hr!==''?'':eEl.value,hours:hr!==''?parseFloat(hr.replace(',','.')):null,wfh_hours:num(wfhEl),commute_hours:num(comEl),ooo_hours:num(oooEl),other_hours:num(othEl),note:document.getElementById('lh-note').value,write_calendar:true,write_excel:true,dry_run:false};callSimple('/api/users/'+encodeURIComponent(UID)+'/log-hours',body,lo,(d)=>'✓ '+(d.summary_text||'Uloženo.'),true);});"
                 "})();"
                 "</script>"
             )
@@ -4003,11 +4038,42 @@ def create_server(
                 start_time = str(payload.get("start_time") or "").strip()
                 end_time = str(payload.get("end_time") or "").strip()
                 raw_bonus = payload.get("bonus_hours")
-                bonus_override = (
+                bonus_override: float | None = (
                     float(raw_bonus)
                     if (raw_bonus is not None and str(raw_bonus).strip() != "")
                     else None
                 )
+                bonus_items_override: list[dict[str, Any]] | None = None
+                part_keys = ("wfh_hours", "commute_hours", "ooo_hours", "other_hours")
+                if "bonus_items" in payload and isinstance(payload.get("bonus_items"), list):
+                    bonus_items_override = normalize_bonus_items(payload.get("bonus_items"))
+                    bonus_override = resolve_bonus_hours(0.0, bonus_items_override)
+                    if bonus_override > 12:
+                        raise ValueError("Součet hodin mimo pracoviště nesmí překročit 12 h.")
+                elif any(k in payload for k in part_keys):
+                    def _pnum(key: str) -> float:
+                        rv = payload.get(key)
+                        if rv is None or str(rv).strip() == "":
+                            return 0.0
+                        fv = float(str(rv).replace(",", "."))
+                        if fv < 0 or fv > 12:
+                            raise ValueError(f"{key} musí být v rozsahu 0 až 12 h.")
+                        return round(fv, 2)
+
+                    raw_parts: list[dict[str, Any]] = []
+                    for key, label in (
+                        ("wfh_hours", BONUS_CAT_WFH),
+                        ("commute_hours", BONUS_CAT_COMMUTE),
+                        ("ooo_hours", BONUS_CAT_OOO),
+                        ("other_hours", str(payload.get("other_label") or "Ostatní přípočet").strip()[:60] or "Ostatní přípočet"),
+                    ):
+                        pv = _pnum(key)
+                        if pv > 0:
+                            raw_parts.append({"label": label, "hours": pv})
+                    bonus_items_override = normalize_bonus_items(raw_parts)
+                    bonus_override = resolve_bonus_hours(0.0, bonus_items_override)
+                    if bonus_override > 12:
+                        raise ValueError("Součet hodin mimo pracoviště nesmí překročit 12 h.")
                 excel_mode = str(payload.get("excel_mode") or "auto").strip().lower()
                 note = str(payload.get("note") or "").strip()
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
@@ -4027,6 +4093,7 @@ def create_server(
                     hours=hours_val,
                     excel_mode=excel_mode,
                     bonus_hours_override=bonus_override,
+                    bonus_items_override=bonus_items_override,
                     note=note,
                     ideal_week=profile.ideal_week,
                     write_calendar=bool(payload.get("write_calendar", True)),

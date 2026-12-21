@@ -3158,11 +3158,18 @@ def test_configurable_bonus_manual_override_api_and_web_ui(tmp_path: Path) -> No
             d_get = json.loads(r_get.read().decode("utf-8"))
         assert "Dojíždění 0.5 h" in d_get["bonus_summary"]
 
-        # Profile HTML renders bonus breakdown controls
+        # Profile HTML renders simplified 1-click attendance fields (no raw JSON log or dry-run button)
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/enroll/buser") as r_prof:
             prof_html = r_prof.read().decode("utf-8")
         assert "id='bonus-settings'" in prof_html
-        assert "id='lh-bonus'" in prof_html
+        assert "id='lh-wfh'" in prof_html
+        assert "id='lh-commute'" in prof_html
+        assert "id='lh-ooo'" in prof_html
+        assert "id='lh-save-btn'" in prof_html
+        assert "id='lh-dry-btn'" not in prof_html
+        assert "<pre id='lh-out'" not in prof_html
+        assert "<pre id='topup-out'" not in prof_html
+        assert "JSON.stringify(d,null,2)" not in prof_html
         assert "Dojíždění" in prof_html
 
         # Form POST /enroll/buser/settings sets custom label + clears non-working bonus flag
@@ -3666,6 +3673,125 @@ def test_cross_domain_pairing_dark_logo_vpn_hide_and_1click_installers(tmp_path:
         sh_text = sh_bytes.decode("utf-8")
         assert "/etc/NetworkManager/dispatcher.d/99-${TUNNEL}-auto" in sh_text
         assert base64.b64encode(wg_conf_petr.encode("utf-8")).decode("ascii") in sh_text
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_simple_1click_parts_outlook_physical_only_and_no_raw_logs(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "auth": {"tenant_id": "t", "client_id": "c"},
+                "hours": {"bonus_hours": 3, "max_hours_per_day": 12, "rounding_step": 0.5},
+                "excel": {"sharepoint_url": "https://example.invalid/x.xlsx", "worksheet_name": "Test", "hours_col": "C", "note_col": "J"},
+                "team": {"users_dir": str(tmp_path / "users"), "enroll_code": "kod-1click"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    registry = UserRegistry(cfg.team.users_dir)
+    profile = registry.save_user(UserProfile(user_id="oneclick", display_name="One Click", worksheet_name="Test", source="home_assistant"))
+    user_cfg = build_user_config(cfg, profile, registry)
+    store = AttendanceStore(registry.user_log_path("oneclick"))
+
+    mock_client = MagicMock()
+    mock_client.resolve_sharepoint_file.return_value = {"drive_id": "d1", "item_id": "i1"}
+    mock_client.get_worksheet_used_range.return_value = {
+        "row_index": 0,
+        "column_index": 0,
+        "values": [["Datum", "", "Hodiny"], ["2026-09-25", "", ""]],
+    }
+    mock_client.update_attendance_row.return_value = [{"address": "Test!C2", "value": 5, "dry_run": False}]
+    mock_client.sync_physical_calendar_sessions.return_value = [{"action": "created", "id": "ev-phys"}]
+
+    # 1. Pure WFH + commute day (0 h on-site): Outlook MUST NOT be called!
+    res_wfh = log_manual_work_entry(
+        cfg=user_cfg,
+        store=store,
+        target_date=date(2026, 9, 25),
+        start_time="08:00",
+        hours=0.0,
+        bonus_items_override=[
+            {"label": "Práce z domova", "hours": 4.0},
+            {"label": "Dojíždění", "hours": 1.0},
+        ],
+        client=mock_client,
+    )
+    assert res_wfh["physical_hours"] == 0.0
+    assert res_wfh["calendar_status"] == "skipped_non_physical"
+    assert res_wfh["excel_hours"] == 5
+    assert "Outlook beze změny" in res_wfh["summary_text"]
+    assert "Výkaz 5 h" in res_wfh["summary_text"]
+    mock_client.sync_physical_calendar_sessions.assert_not_called()
+    assert mock_client.update_attendance_row.call_count == 1
+    assert "Práce z domova 4 h" in mock_client.update_attendance_row.call_args.kwargs["note_text"]
+    assert "Dojíždění 1 h" in mock_client.update_attendance_row.call_args.kwargs["note_text"]
+
+    # 2. Mixed day (6 h on-site + 2 h WFH + 1 h commute): Outlook gets ONLY 6 h physical, Excel gets 9 h
+    mock_client.reset_mock()
+    res_mix = log_manual_work_entry(
+        cfg=user_cfg,
+        store=store,
+        target_date=date(2026, 9, 25),
+        start_time="08:00",
+        end_time="14:00",
+        bonus_items_override=[
+            {"label": "Práce z domova", "hours": 2.0},
+            {"label": "Dojíždění", "hours": 1.0},
+        ],
+        client=mock_client,
+    )
+    assert res_mix["physical_hours"] == 6.0
+    assert res_mix["calendar_status"] == "updated"
+    assert res_mix["excel_hours"] == 9
+    assert "Outlook 08:00–14:00 (6 h)" in res_mix["summary_text"]
+    assert "Výkaz 9 h" in res_mix["summary_text"]
+    mock_client.sync_physical_calendar_sessions.assert_called_once()
+    sent_sessions = mock_client.sync_physical_calendar_sessions.call_args.kwargs["sessions"]
+    assert len(sent_sessions) == 1
+    assert sent_sessions[0][0].strftime("%H:%M") == "08:00"
+    assert sent_sessions[0][1].strftime("%H:%M") == "14:00"
+
+    # 3. Live HTTP dashboard + API part fields
+    server = create_server(cfg, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as r_dash:
+            dash_html = r_dash.read().decode("utf-8")
+        assert "id='ql-wfh'" in dash_html
+        assert "id='ql-commute'" in dash_html
+        assert "id='ql-ooo'" in dash_html
+        assert "id='ql-preview'" in dash_html
+        assert "id='ql-dry-btn'" not in dash_html
+        assert "<pre id='ql-out'" not in dash_html
+        assert "JSON.stringify(d,null,2)" not in dash_html
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/users/oneclick/log-hours",
+            data=json.dumps(
+                {
+                    "date": "2026-09-29",
+                    "hours": 0,
+                    "wfh_hours": 3.5,
+                    "commute_hours": 0.5,
+                    "ooo_hours": 1.0,
+                    "dry_run": True,
+                }
+            ).encode("utf-8"),
+            headers={"Authorization": "Bearer kod-1click", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req) as resp:
+            d = json.loads(resp.read().decode("utf-8"))
+        assert d["calendar_status"] == "skipped_non_physical"
+        assert d["excel_hours"] == 5
+        assert "Výkaz 5 h" in d["summary_text"]
     finally:
         server.shutdown()
         server.server_close()
