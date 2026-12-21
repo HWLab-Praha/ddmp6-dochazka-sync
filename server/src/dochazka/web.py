@@ -52,7 +52,7 @@ from .reconcile import (
 from .tracker import AttendanceStore
 from .users import UserProfile, UserRegistry, build_user_config, generate_webhook_token, validate_user_id
 from .web_auth import SessionManager, WebAuthStore, parse_cookie_header
-from .wireguard import WireGuardProfile, WireGuardStore, normalize_match_key, sanitize_tunnel_name
+from .wireguard import WireGuardProfile, WireGuardStatusStore, WireGuardStore, normalize_match_key, sanitize_tunnel_name
 
 _ENROLL_STATUS_RE = re.compile(r"^/api/enroll/([^/]+)/status$")
 _ENROLL_PAGE_RE = re.compile(r"^/enroll/([^/]+)$")
@@ -1143,9 +1143,11 @@ def create_server(
     shared_plan_path = cfg.team.shared_plan_path or (cfg.team.users_dir.parent / "shared_ideal_week.xlsx")
     site_config_path = cfg.team.site_config_path or (cfg.team.users_dir.parent / "site_config.json")
     wg_profiles_path = cfg.team.wireguard_profiles_path or (cfg.team.users_dir.parent / "wireguard_profiles.json")
+    wg_status_path = cfg.team.wireguard_status_path or (cfg.team.users_dir.parent / "wireguard_status.json")
     cert_assets_dir = cfg.team.cert_assets_dir
     auth_store = WebAuthStore(auth_users_path)
     wg_store = WireGuardStore(wg_profiles_path)
+    wg_status_store = WireGuardStatusStore(wg_status_path)
     session_secret = cfg.team.session_secret or cfg.team.enroll_code or secrets.token_hex(24)
     sessions = SessionManager(session_secret)
     bind_host = host if host is not None else cfg.team.web_host
@@ -1707,6 +1709,20 @@ def create_server(
             )
 
             vpn_section = _build_connection_card(site)
+            sess = self._current_session()
+            my_wg = self._find_my_wg_profile(sess)
+            my_vpn_section = ""
+            if sess is not None and my_wg is not None:
+                my_vpn_section = (
+                    "<details id='cert-my-vpn' class='card'>"
+                    "<summary>🔐 Nastavit mou VPN na dalším zařízení (1 kliknutí)</summary>"
+                    f"<p>Profil: <strong>{html.escape(my_wg.name)}</strong> (<code>{html.escape(my_wg.address or '—')}</code>).</p>"
+                    "<div style='display:flex;gap:0.65rem;flex-wrap:wrap;margin-bottom:0.5rem'>"
+                    "<a class='btn' href='/api/me/install-vpn.cmd'>⬇ Windows (.cmd)</a>"
+                    "<a class='btn secondary' href='/api/me/install-vpn.sh'>⬇ Linux / macOS (.sh)</a>"
+                    "<a class='btn secondary' href='/api/me/vpn.conf'>⬇ WireGuard (.conf)</a>"
+                    "</div></details>"
+                )
 
             body = (
                 "<div class='card' style='display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap'>"
@@ -1744,6 +1760,7 @@ def create_server(
                 f"{sha_html}"
                 "</details>"
                 f"{services_section}"
+                f"{my_vpn_section}"
                 f"{vpn_section}"
                 "<script>"
                 "(function(){"
@@ -1772,13 +1789,25 @@ def create_server(
                 )
                 return
 
-            matrix = build_accounts_matrix(auth_store, wg_store, registry, cfg, shared_plan_path=shared_plan_path)
+            matrix = build_accounts_matrix(
+                auth_store,
+                wg_store,
+                registry,
+                cfg,
+                shared_plan_path=shared_plan_path,
+                wg_status_store=wg_status_store,
+            )
             s = matrix["summary"]
 
+            wg_sub = (
+                f"aktivních {s['wg_active']} / {s['wg_paired']}"
+                if s.get("wg_status_known")
+                else f"celkem {s['wg_total']} profilů"
+            )
             stats_html = (
                 "<div class='stats'>"
                 f"<div class='stat'><small class='muted'>BookStack účty</small><div class='num'>{s['bookstack_total']}</div><small class='muted'>{s['bookstack_admins']} adminů</small></div>"
-                f"<div class='stat'><small class='muted'>WireGuard VPN</small><div class='num'>{s['wg_paired']} / {s['bookstack_total']}</div><small class='muted'>celkem {s['wg_total']} profilů</small></div>"
+                f"<div class='stat'><small class='muted'>WireGuard VPN</small><div class='num'>{s['wg_paired']} / {s['bookstack_total']}</div><small class='muted'>{wg_sub}</small></div>"
                 f"<div class='stat'><small class='muted'>Docházka</small><div class='num'>{s['dochazka_enrolled']} / {s['bookstack_total']}</div><small class='muted'>zaregistrováno</small></div>"
                 f"<div class='stat'><small class='muted'>Microsoft 365</small><div class='num'>{s['m365_connected']} / {s['dochazka_enrolled']}</div><small class='muted'>napojeno</small></div>"
                 f"<div class='stat'><small class='muted'>Plán směn (.xlsx)</small><div class='num'>{s['plan_paired']} / {s['bookstack_total']}</div><small class='muted'>{s['plan_sheets_total']} listů</small></div>"
@@ -1804,8 +1833,17 @@ def create_server(
 
                 wg = row["wg"]
                 if wg:
-                    wg_cls = "ok" if wg["enabled"] else "err"
-                    wg_cell = f"<span class='badge {wg_cls}'>OK</span><br><small class='muted'><code>{html.escape(wg['address'])}</code> ({html.escape(wg['name'])})</small>"
+                    if not wg["enabled"]:
+                        wg_cls, wg_lbl = "err", "Vypnuto"
+                    elif wg.get("connected_now"):
+                        wg_cls, wg_lbl = "ok", "Aktivní"
+                    elif wg.get("has_connected"):
+                        wg_cls, wg_lbl = "ok", "Nastaveno"
+                    elif wg.get("status_known"):
+                        wg_cls, wg_lbl = "warn", "Čeká na aktivaci"
+                    else:
+                        wg_cls, wg_lbl = "ok", "OK"
+                    wg_cell = f"<span class='badge {wg_cls}'>{wg_lbl}</span><br><small class='muted'><code>{html.escape(wg['address'])}</code> ({html.escape(wg['name'])})</small>"
                 else:
                     wg_cell = "<span class='badge warn'>Chybí</span>"
 
@@ -1909,7 +1947,8 @@ def create_server(
                 "<details class='card'><summary>🔄 Jak synchronizovat nové účty z BookStacku a WireGuardu</summary>"
                 "<p>Po přidání nového kolegy do BookStacku spusť na serveru:</p>"
                 "<pre>bash server/scripts/sync-bookstack-users.sh\n"
-                "bash server/scripts/sync-wireguard-users.sh</pre>"
+                "bash server/scripts/sync-wireguard-users.sh\n"
+                "bash server/scripts/sync-wireguard-status.sh</pre>"
                 "<p><small class='muted'>Pro správu certifikátu, VPN nastavení, sdíleného plánu .xlsx a ručního generátoru pokračuj do <a href='/admin/plan'>Nastavení</a>.</small></p>"
                 "</details>"
             )
@@ -2853,20 +2892,30 @@ def create_server(
                     "})();"
                     "</script>"
                 )
-            vpn_active = self._is_request_via_vpn(my_wg, site)
+            via_vpn_req = self._is_request_via_vpn(my_wg, site)
+            wg_peer_status = (
+                wg_status_store.get_for_address(my_wg.address)
+                if my_wg is not None
+                else None
+            )
+            vpn_connected_now = via_vpn_req or bool(wg_peer_status and wg_peer_status.connected_now)
+            vpn_activated = vpn_connected_now or bool(wg_peer_status and wg_peer_status.has_connected)
             client_ip = self._client_ip()
 
             net_label = html.escape(site.local_network_label or "Lokální síť")
-            if vpn_active:
-                net_label += f" · <span class='badge ok'>🔒 VPN aktivní ({html.escape(client_ip)})</span>"
+            if vpn_connected_now:
+                ip_suffix = f" ({html.escape(client_ip)})" if via_vpn_req and client_ip else ""
+                net_label += f" · <span class='badge ok'>🔒 VPN aktivní{ip_suffix}</span>"
+            elif vpn_activated:
+                net_label += " · <span class='badge ok'>✓ VPN nastavená</span>"
             elif site.vpn.enabled:
                 net_label += f" · {html.escape(site.vpn.protocol or 'VPN')}"
 
-            # Hide VPN activation guide/card completely when the user is already connected via VPN
-            conn_card = "" if vpn_active else _build_connection_card(site)
+            # Hide VPN activation guide/card completely when the user already has VPN active or activated in WireGuard logs
+            conn_card = "" if vpn_activated else _build_connection_card(site)
 
             my_bundle_card = ""
-            if not vpn_active and sess is not None and my_wg is not None:
+            if not vpn_activated and sess is not None and my_wg is not None:
                 wg_addr = html.escape(my_wg.address or "—")
                 my_bundle_card = (
                     "<div id='vpn-activate' class='card' style='border-color:#EE4037'>"

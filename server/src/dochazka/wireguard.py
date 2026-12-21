@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import unicodedata
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -140,3 +142,91 @@ class WireGuardStore:
         except OSError:
             pass
         return len(profiles)
+
+
+def _normalize_peer_ip(address: str) -> str:
+    return (address or "").strip().split("/", 1)[0].strip()
+
+
+@dataclass(frozen=True)
+class WireGuardPeerStatus:
+    address: str
+    latest_handshake: int
+    transfer_rx: int
+    transfer_tx: int
+    has_connected: bool
+    connected_now: bool
+    last_seen_at: str
+
+
+class WireGuardStatusStore:
+    """Reader for non-secret WireGuard runtime status exported by sync-wireguard-status.sh."""
+
+    def __init__(self, path: Path, active_window_seconds: int = 180) -> None:
+        self.path = path
+        self.active_window_seconds = max(1, int(active_window_seconds))
+
+    def _load_raw(self) -> dict[str, Any] | None:
+        if not self.path.is_file():
+            return None
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return raw if isinstance(raw, dict) else None
+
+    def is_available(self) -> bool:
+        raw = self._load_raw()
+        return bool(raw is not None and isinstance(raw.get("peers"), dict))
+
+    def get_all(self, now_ts: int | None = None) -> dict[str, WireGuardPeerStatus]:
+        raw = self._load_raw()
+        if raw is None or not isinstance(raw.get("peers"), dict):
+            return {}
+        now = int(time.time()) if now_ts is None else int(now_ts)
+        raw_win = raw.get("active_window_seconds")
+        try:
+            window = int(raw_win) if raw_win is not None and int(raw_win) > 0 else self.active_window_seconds
+        except (TypeError, ValueError):
+            window = self.active_window_seconds
+
+        result: dict[str, WireGuardPeerStatus] = {}
+        for raw_ip, item in raw["peers"].items():
+            if not isinstance(item, dict):
+                continue
+            ip = _normalize_peer_ip(str(raw_ip))
+            if not ip:
+                continue
+            try:
+                latest_hs = max(0, int(item.get("latest_handshake") or 0))
+            except (TypeError, ValueError):
+                latest_hs = 0
+            try:
+                rx = max(0, int(item.get("transfer_rx") or 0))
+            except (TypeError, ValueError):
+                rx = 0
+            try:
+                tx = max(0, int(item.get("transfer_tx") or 0))
+            except (TypeError, ValueError):
+                tx = 0
+            has_connected = bool(item.get("has_connected") or latest_hs > 0 or rx > 0 or tx > 0)
+            connected_now = bool(latest_hs > 0 and (now - latest_hs) <= window)
+            last_seen = str(item.get("last_seen_at") or "").strip()
+            if not last_seen and latest_hs > 0:
+                last_seen = datetime.fromtimestamp(latest_hs, tz=timezone.utc).replace(microsecond=0).isoformat()
+            result[ip] = WireGuardPeerStatus(
+                address=ip,
+                latest_handshake=latest_hs,
+                transfer_rx=rx,
+                transfer_tx=tx,
+                has_connected=has_connected,
+                connected_now=connected_now,
+                last_seen_at=last_seen,
+            )
+        return result
+
+    def get_for_address(self, address: str, now_ts: int | None = None) -> WireGuardPeerStatus | None:
+        ip = _normalize_peer_ip(address)
+        if not ip:
+            return None
+        return self.get_all(now_ts=now_ts).get(ip)

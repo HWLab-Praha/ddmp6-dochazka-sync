@@ -3796,3 +3796,164 @@ def test_simple_1click_parts_outlook_physical_only_and_no_raw_logs(tmp_path: Pat
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_wireguard_status_hides_vpn_activate_and_updates_accounts(tmp_path: Path) -> None:
+    import time as _time
+    import bcrypt
+    from dochazka.bundle import save_site_config_file
+    from dochazka.web_auth import AuthAccount
+    from dochazka.wireguard import WireGuardProfile, WireGuardStatusStore, WireGuardStore
+
+    now_ts = int(_time.time())
+    status_path = tmp_path / "wireguard_status.json"
+    status_path.write_text(
+        json.dumps(
+            {
+                "updated_at": "2026-12-21T08:00:00+00:00",
+                "active_window_seconds": 180,
+                "peers": {
+                    "198.51.100.10": {
+                        "latest_handshake": now_ts - 30,
+                        "transfer_rx": 12000,
+                        "transfer_tx": 8000,
+                        "has_connected": True,
+                        "connected_now": True,
+                        "last_seen_at": "2026-12-21T07:59:30+00:00",
+                    },
+                    "198.51.100.11": {
+                        "latest_handshake": now_ts - 7200,
+                        "transfer_rx": 5000,
+                        "transfer_tx": 2000,
+                        "has_connected": True,
+                        "connected_now": False,
+                        "last_seen_at": "2026-12-21T06:00:00+00:00",
+                    },
+                    "198.51.100.12": {
+                        "latest_handshake": 0,
+                        "transfer_rx": 0,
+                        "transfer_tx": 0,
+                        "has_connected": False,
+                        "connected_now": False,
+                        "last_seen_at": "",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Unit tests for WireGuardStatusStore
+    st_store = WireGuardStatusStore(status_path)
+    assert st_store.is_available() is True
+    p_now = st_store.get_for_address("198.51.100.10/32", now_ts=now_ts)
+    assert p_now is not None and p_now.connected_now is True and p_now.has_connected is True
+    p_prev = st_store.get_for_address("198.51.100.11", now_ts=now_ts)
+    assert p_prev is not None and p_prev.connected_now is False and p_prev.has_connected is True
+    p_wait = st_store.get_for_address("198.51.100.12", now_ts=now_ts)
+    assert p_wait is not None and p_wait.connected_now is False and p_wait.has_connected is False
+
+    # 2. Integration tests against /, /cert, and /accounts
+    auth_path = tmp_path / "auth_users.json"
+    wg_path = tmp_path / "wireguard_profiles.json"
+    site_path = tmp_path / "site_config.json"
+    pw_hash = bcrypt.hashpw(b"test-pw", bcrypt.gensalt()).decode("utf-8")
+
+    auth_store = WebAuthStore(auth_path)
+    auth_store.import_accounts(
+        [
+            AuthAccount(name="Active User", email="active@example.invalid", password_hash=pw_hash, is_admin=True),
+            AuthAccount(name="Prev User", email="prev@example.invalid", password_hash=pw_hash, is_admin=False),
+            AuthAccount(name="Wait User", email="wait@example.invalid", password_hash=pw_hash, is_admin=False),
+        ]
+    )
+
+    wg_store = WireGuardStore(wg_path)
+    wg_store.save_profiles(
+        [
+            WireGuardProfile(client_id="c1", name="Active", email="active@example.invalid", address="198.51.100.10", enabled=True, conf_text="[Interface]\nPrivateKey = fake1\n"),
+            WireGuardProfile(client_id="c2", name="Prev", email="prev@example.invalid", address="198.51.100.11", enabled=True, conf_text="[Interface]\nPrivateKey = fake2\n"),
+            WireGuardProfile(client_id="c3", name="Wait", email="wait@example.invalid", address="198.51.100.12", enabled=True, conf_text="[Interface]\nPrivateKey = fake3\n"),
+        ]
+    )
+    save_site_config_file(
+        {"org_name": "Example Org", "vpn": {"enabled": True, "protocol": "WireGuard", "subnet_cidr": "198.51.100.0/24"}},
+        site_path,
+    )
+
+    base_cfg = load_config(ROOT / "server" / "config.example.json")
+    cfg = replace(
+        base_cfg,
+        team=replace(
+            base_cfg.team,
+            users_dir=tmp_path / "users",
+            enroll_code="tok-wg-st",
+            login_required=True,
+            session_secret="sec-wg-st",
+            auth_users_path=auth_path,
+            site_config_path=site_path,
+            wireguard_profiles_path=wg_path,
+            wireguard_status_path=status_path,
+        ),
+    )
+
+    server = create_server(cfg, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect)
+
+    def _login(email: str) -> str:
+        form = urllib.parse.urlencode({"identifier": email, "password": "test-pw"}).encode("utf-8")
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            opener.open(urllib.request.Request(f"http://127.0.0.1:{port}/login", data=form, method="POST"))
+        assert exc.value.code == 303
+        return exc.value.headers.get("Set-Cookie", "").split(";", 1)[0]
+
+    def _get(path: str, cookie: str) -> str:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}",
+            headers={"Cookie": cookie, "X-Real-IP": "192.0.2.50"},
+        )
+        with opener.open(req) as resp:
+            assert resp.status == 200
+            return resp.read().decode("utf-8")
+
+    try:
+        # Active WG handshake from LAN IP -> card hidden, "VPN aktivní" shown
+        c_active = _login("active@example.invalid")
+        html_active = _get("/", c_active)
+        assert "id='vpn-activate'" not in html_active
+        assert "VPN aktivní" in html_active
+
+        # Older WG handshake (has_connected=True) from LAN IP -> card hidden, "VPN nastavená" shown
+        c_prev = _login("prev@example.invalid")
+        html_prev = _get("/", c_prev)
+        assert "id='vpn-activate'" not in html_prev
+        assert "VPN nastavená" in html_prev
+
+        # Never connected (handshake=0, rx=0, tx=0) from LAN IP -> card SHOWN
+        c_wait = _login("wait@example.invalid")
+        html_wait = _get("/", c_wait)
+        assert "id='vpn-activate'" in html_wait
+
+        # /cert keeps collapsed self-service VPN section for signed-in user with WG profile
+        html_cert = _get("/cert", c_active)
+        assert "id='cert-my-vpn'" in html_cert
+        assert "/api/me/install-vpn.cmd" in html_cert
+
+        # /accounts displays live WireGuard statuses
+        html_acc = _get("/accounts", c_active)
+        assert "aktivních 2 / 3" in html_acc
+        assert ">Aktivní<" in html_acc
+        assert ">Nastaveno<" in html_acc
+        assert ">Čeká na aktivaci<" in html_acc
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

@@ -8,7 +8,7 @@ from .config import AppConfig
 from .ideal_week import list_employee_sheets
 from .users import UserProfile, UserRegistry
 from .web_auth import AuthAccount, WebAuthStore
-from .wireguard import WireGuardProfile, WireGuardStore, normalize_match_key
+from .wireguard import WireGuardProfile, WireGuardStatusStore, WireGuardStore, normalize_match_key
 
 
 def _emails_compatible(email_a: str, email_b: str) -> bool:
@@ -214,10 +214,13 @@ def build_accounts_matrix(
     registry: UserRegistry,
     cfg: AppConfig,
     shared_plan_path: Path | None = None,
+    wg_status_store: WireGuardStatusStore | None = None,
 ) -> dict[str, Any]:
     """Build cross-service account pairing matrix (BookStack <-> WireGuard <-> Docházka <-> M365 <-> Plan)."""
     bs_accounts = auth_store.list_accounts()
     wg_profiles = wg_store.list_profiles()
+    wg_status_available = bool(wg_status_store is not None and wg_status_store.is_available())
+    wg_statuses = wg_status_store.get_all() if wg_status_available and wg_status_store is not None else {}
     users = registry.list_users()
 
     surname_counts: dict[str, int] = {}
@@ -251,6 +254,7 @@ def build_accounts_matrix(
     rows: list[dict[str, Any]] = []
 
     wg_paired = 0
+    wg_active = 0
     dochazka_enrolled = 0
     m365_connected = 0
     plan_paired = 0
@@ -264,6 +268,10 @@ def build_accounts_matrix(
         if wg is not None:
             matched_wg_ids.add(wg.client_id or wg.name)
             wg_paired += 1
+        wg_ip_key = wg.address.split("/", 1)[0].strip() if wg is not None else ""
+        wg_st = wg_statuses.get(wg_ip_key) if wg_ip_key else None
+        if wg is not None and wg_st is not None and wg_st.has_connected:
+            wg_active += 1
 
         u: UserProfile | None = _match_attendance_user(
             acc,
@@ -310,6 +318,10 @@ def build_accounts_matrix(
                         "name": wg.name,
                         "address": wg.address,
                         "enabled": wg.enabled,
+                        "status_known": wg_status_available,
+                        "connected_now": bool(wg_st.connected_now) if wg_st is not None else False,
+                        "has_connected": bool(wg_st.has_connected) if wg_st is not None else False,
+                        "last_seen_at": wg_st.last_seen_at if wg_st is not None else "",
                     }
                     if wg is not None
                     else None
@@ -362,7 +374,9 @@ def build_accounts_matrix(
             "bookstack_total": len(bs_accounts),
             "bookstack_admins": sum(1 for a in bs_accounts if a.is_admin),
             "wg_paired": wg_paired,
+            "wg_active": wg_active,
             "wg_total": len(wg_profiles),
+            "wg_status_known": wg_status_available,
             "dochazka_enrolled": dochazka_enrolled,
             "m365_connected": m365_connected,
             "plan_sheets_total": len(shared_sheets),
